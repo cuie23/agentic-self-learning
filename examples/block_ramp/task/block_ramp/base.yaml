@@ -1,0 +1,29 @@
+# block_ramp: push the cube from the table onto the ramp's top platform,
+# ending with the orientation it started with. Read by asl.drake (sampler and
+# evaluator); the agent reads ../../TASK.md instead and never this file.
+server_task: block_ramp
+episode_seconds: 60
+settle_seconds: 1.0
+object_floor_z: -0.1         # an object below this fell off: the episode ends
+record_hz: 100
+seed_salt: 0
+objects:
+  cube:
+    # start: the reference simulation's (the server reports it)
+    jitter: {xy_m: 0.02, yaw_deg: 15}
+    mass_scale: [0.85, 1.15]       # the model's own mass, +-15%
+    friction_scale: [0.85, 1.15]   # the model's own friction, +-15%
+goal:
+  cube:
+    position: [0.53, -0.28, 0.178870757]   # centered on the top platform, resting
+    orientation: start
+tolerance: {position_m: 0.02, angle_rad: 0.1}
+defaults: ../../../../controllers/build/tasks/block_ramp/defaults
+capture:
+  surface_z: -0.029
+  entities:
+    cube: {kind: object, body: cube, bbox: [0.08, 0.08, 0.08], asset_type: cube}
+    ramp: {kind: static, body: ramp, asset_type: ramp}
+    table: {kind: static, body: ground, asset_type: table}
+  arms:
+    franka: {models: [panda, end_effector_full], ee_body: end_effector_tip, arm_coords: [0, 1, 2, 3, 4, 5, 6]}

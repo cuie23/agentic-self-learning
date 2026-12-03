@@ -105,6 +105,15 @@ class Loop:
         (self.run_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
         return report
 
+    def _training_log(self) -> None:
+        """``training_log.md``: per iteration, how the policy did and what the agent meant to change."""
+        from .tasklog import write_log
+
+        try:
+            write_log(self.run_dir)
+        except Exception as exc:  # noqa: BLE001 - the log must never stop a run
+            self.log("warning", message=f"training log not written: {type(exc).__name__}: {exc}")
+
     # ------------------------------------------------------------ steps
     def _propose(
         self, it_dir: Path, previous: Path | None, brief: str, feedback: str | None, frames: Path | None
@@ -121,7 +130,8 @@ class Loop:
                 self.tokens[key] = self.tokens.get(key, 0) + int(value)
             self.agent.archive(it_dir / "agent" / f"round{round_}")
             try:
-                errors = check_workflow(workspace_policy, self.tools)
+                options = self.agent.check_options() if hasattr(self.agent, "check_options") else None
+                errors = check_workflow(workspace_policy, self.tools, tools_file=self.cfg.tools, options=options)
             except Exception as exc:  # noqa: BLE001 - a policy the check cannot read is a rejected one
                 errors = [f"the check could not read the policy: {type(exc).__name__}: {exc}"]
             self.log(
@@ -214,11 +224,18 @@ class Loop:
     # ------------------------------------------------------------ the loop
     def run(self) -> dict[str, Any]:
         cfg = self.cfg
+        if cfg.execution.backend == "drake":
+            from .drake.update import ensure_current
+
+            status = ensure_current(cfg.execution.controllers_update, cfg.execution.server_record,
+                                    self.run_dir / "controllers_build.log")
+            self.log("controllers", status=status)
         (self.run_dir / "config.yaml").write_text(yaml.safe_dump(json.loads(cfg.model_dump_json()), sort_keys=False))
         self.log(
             "start", run_dir=str(self.run_dir), task=cfg.task, agent=cfg.agent.kind, model=cfg.agent.model,
             feedback=f"{'+'.join(cfg.feedback.form) or 'outcome'}/{cfg.feedback.spatial}/{cfg.feedback.granularity}",
-            robosimstudio=_revision(cfg.rss()),
+            **({"robosimstudio": _revision(cfg.rss())} if cfg.execution.backend == "robosimstudio"
+               else {"controllers": _controllers_revision(cfg)}),
         )
         previous: Path | None = None
         feedback: str | None = None
@@ -276,6 +293,7 @@ class Loop:
             feedback = self._feedback(k, it_dir, train)
             previous = it_dir / "workflow"
             self._report("running")
+            self._training_log()
 
             streak = streak + 1 if train.n and train.successes == train.n else 0
             if streak >= cfg.loop.perfect_streak:
@@ -289,6 +307,7 @@ class Loop:
                 self._evaluate(best, best_dir)
             deliver(best_dir / "workflow", self.run_dir / "policy")
         report = self._report(stopped)
+        self._training_log()
         # Every round's workspace is archived under iterations/; the live one is not needed again.
         shutil.rmtree(self.agent.workspace, ignore_errors=True)
         self.log("done", stopped=stopped, best_by_train=report["best_by_train"], agent_usd=report["agent_usd"])
@@ -323,7 +342,10 @@ def deliver(workflow_dir: Path, dest: Path) -> list[str]:
     copied = ["workflow.json"]
     dest.mkdir(parents=True)
     shutil.copyfile(workflow_dir / "workflow.json", dest / "workflow.json")
-    for path in sorted(keep):
+    # Parameter files the policy passes to its tools travel with it.
+    params = [p for p in sorted((workflow_dir / "params").rglob("*")) if p.is_file()] if (
+        workflow_dir / "params").is_dir() else []
+    for path in sorted(keep) + params:
         relative = path.relative_to(workflow_dir)
         (dest / relative).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, dest / relative)
@@ -341,6 +363,17 @@ def _revision(repo: Path) -> str:
         ).stdout.strip()
     except OSError:
         return ""
+
+
+def _controllers_revision(cfg: Config) -> str:
+    """The controller server a Drake run ran on: its pins and hash."""
+    from .drake.server import server_info
+
+    try:
+        info = server_info(cfg.execution.server_record)
+    except (OSError, RuntimeError) as exc:
+        return f"unavailable: {exc}"
+    return f"dairlib {info['dairlib_commit']} c3 {info['c3_commit'][:9]} server {info['sha256'][:12]}"
 
 
 def _differs(a: Path, b: Path) -> bool:

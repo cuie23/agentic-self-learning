@@ -51,7 +51,7 @@ git clone https://github.com/robosimstudio/robosimstudio.git
 git -C robosimstudio checkout 87b5e32               # the revision pyproject.toml pins
 git clone https://github.com/graph-robots/agentic-self-learning.git
 cd agentic-self-learning
-uv sync --python 3.12                               # RoboSimStudio, graph-as-policy and this package
+uv sync --python 3.12 --extra rss                   # RoboSimStudio, graph-as-policy and this package
 export ROBOSIMSTUDIO_REPO=$PWD/../robosimstudio
 
 uv run asl-run --config examples/cube_in_tray/config.yaml --set execution.gpu=0
@@ -144,6 +144,26 @@ red cube and put it in the tray". Every episode draws where the cube and the
 tray stand, how the cube is turned, and how heavy and slippery both are. Its
 README has the measured run and the policy it delivered.
 
+## Drake tasks with C3
+
+[`examples/block_ramp`](examples/block_ramp), [`examples/jack`](examples/jack)
+and [`examples/wuji`](examples/wuji) run in Drake, with dairlib's
+contact-implicit controllers (LCSFactory, C3 and each robot's OSC) as GaP
+tools whose code the agent can read but not change; it tunes them only
+through parameter files. The controllers come from the head of dairlib's
+[`eric/LLM_C3`](https://github.com/DAIRLab/dairlib/tree/eric/LLM_C3) branch;
+each run rebuilds them first when the branch has moved.
+
+```bash
+uv sync --python 3.12                             # no RoboSimStudio needed (no GPU either)
+controllers/build.sh
+uv run asl-run --config examples/block_ramp/config.yaml
+uv run asl-log outputs/block_ramp/<timestamp>     # per iteration: metrics and the agent's diagnosis
+```
+
+See [docs/guide/drake.md](docs/guide/drake.md) and
+[controllers/README.md](controllers/README.md).
+
 ## A task of your own
 
 A task is three files beside each other:
@@ -172,6 +192,11 @@ See [docs/guide/tasks.md](docs/guide/tasks.md).
 | `asl/skills.py` | The skill library: what is offered, and how |
 | `asl/prompts/` | The workflow format and the briefs the agent gets |
 | `examples/cube_in_tray/` | The example task, its configs and tools, and the delivered policy |
+| `examples/block_ramp/`, `jack/`, `wuji/` | The Drake tasks: brief, models, default parameter files, tools, config |
+| `asl/drake/` | The Drake backend: the tools (connector), the batch runner, the capture writer, the task documents |
+| `controllers/` | The controller server (C++ over dairlib and c3) and its build |
+| `skill_library/` | The `contact-implicit-control` skill |
+| `asl/tasklog.py` | The training log (`asl-log`) |
 | `docs/guide/` | Feedback conditions, configuration, agents, skills, tasks, and how this relates to the paper's runs |
 | `docs/` | The project page |
 

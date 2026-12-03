@@ -65,21 +65,26 @@ from this directory, before you finish, and fix every error it reports. Do not
 run the simulator, install anything, or edit anything outside `workflow/`.
 To retire a script, stop referencing it from `workflow.json`.
 
-When the check is clean, stop and say in a few sentences what you changed and why.
+{closing}
 """
+
+CLOSING_PLAIN = "When the check is clean, stop and say in a few sentences what you changed and why."
+CLOSING_DIAGNOSIS = (
+    "When the check is clean, stop and end with two short paragraphs. `Diagnosis:` what you think\n"
+    "went wrong in the last run and what needs to change (for a first policy: what you expect to be\n"
+    "hard). `Change:` what you changed and why."
+)
 
 
 def tools_markdown(tools_file: Path) -> str:
     """TOOLS.md, written from the tools file the check reads."""
     doc = json.loads(Path(tools_file).read_text())
-    lines = [
-        "# Tools",
-        "",
-        "The complete list of tools a policy may call. Poses are world frame, metres,",
-        'as `{"position": {"x","y","z"}, "rotation": {"w","x","y","z"}}`. OBB extents',
-        "are half-extents. `arm_id` 0 is the arm that does the work.",
-        "",
-    ]
+    preamble = doc.get("preamble") or (
+        "The complete list of tools a policy may call. Poses are world frame, metres,\n"
+        'as `{"position": {"x","y","z"}, "rotation": {"w","x","y","z"}}`. OBB extents\n'
+        "are half-extents. `arm_id` 0 is the arm that does the work."
+    )
+    lines = ["# Tools", "", preamble, ""]
     for tool in doc["tools"]:
         params = ", ".join(p["name"] + ("" if p.get("required") else "?") for p in tool.get("params") or [])
         lines += [f"## `{tool['name']}({params})`", "", tool["summary"], "", f"Returns: {tool['returns']}.", ""]
@@ -148,7 +153,52 @@ class Agent:
         paths = [self.run_dir, Path(self.cfg.task_root), Path(self.cfg.out_root), *self.cfg.off_limits]
         if self.cfg.skills.mode == "listed" and self.cfg.skills.path is not None:
             paths.append(Path(self.cfg.skills.path))
+        if self.cfg.execution.backend == "drake":
+            # The dairlib checkout also holds the reference's LLM prompts (stage and subgoal
+            # advice); the controllers' code the agent may read is copied into its workspace.
+            try:
+                from .drake.server import server_info
+
+                paths.append(Path(server_info(self.cfg.execution.server_record, verify=False)["cwd"]))
+            except (OSError, RuntimeError, KeyError):
+                pass
         return paths
+
+    def read_only(self) -> list[Path]:
+        """Paths the session may read but not change: the staged task material and, for the
+        Drake backend, the controllers (their source, their build, the tools that wrap them).
+        The policy changes a controller only through the parameter files it passes."""
+        paths = [self.workspace / f.name for f in self.cfg.workspace_files]
+        if self.cfg.execution.backend == "drake":
+            repo = Path(__file__).resolve().parent.parent
+            paths += [repo / "asl", repo / "controllers"]
+            try:
+                from .drake.server import server_info
+
+                info = server_info(self.cfg.execution.server_record, verify=False)
+            except (OSError, RuntimeError, KeyError):
+                info = None
+            if info:
+                paths.append(Path(info["cwd"]))
+                binary = Path(info["binary"])
+                if "execroot" in binary.parts:  # Bazel's output base: Drake, c3 and the build
+                    paths.append(Path(*binary.parts[: binary.parts.index("execroot")]))
+        return paths
+
+    def check_options(self) -> dict:
+        """What ``asl.check`` needs beyond the tools file: forbidden imports, and how to check parameter files."""
+        options: dict = {"forbidden_imports": list(self.cfg.forbidden_imports)}
+        if self.cfg.execution.backend == "drake":
+            from .drake.spec import load_spec
+
+            spec = load_spec(Path(self.cfg.task_root), self.cfg.task)
+            defaults = spec.defaults_dir()
+            options["params"] = {
+                "task": spec.server_task,
+                "defaults": str(defaults) if defaults else None,
+                "server_record": str(self.cfg.execution.server_record) if self.cfg.execution.server_record else None,
+            }
+        return options
 
     def prepare(
         self,
@@ -180,11 +230,25 @@ class Agent:
             extra += "\n- `SKILLS.md`: skills you may build on" + (
                 ", with their source in `skills/`." if self.cfg.skills.mode == "full" else "."
             )
+        for item in self.cfg.workspace_files:
+            dest = ws / item.name
+            if dest.is_dir():
+                shutil.rmtree(dest)
+            else:
+                dest.unlink(missing_ok=True)
+            if Path(item.path).is_dir():
+                shutil.copytree(item.path, dest, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            else:
+                shutil.copyfile(item.path, dest)
+            extra += f"\n- `{item.name}`: {item.note or 'task material'} (read-only)."
         shutil.rmtree(ws / "frames", ignore_errors=True)
         if feedback is not None and frames is not None and Path(frames).is_dir() and any(Path(frames).iterdir()):
             shutil.copytree(frames, ws / "frames")
             extra += "\n- `frames/`: the stills `FEEDBACK.md` cites. Open them."
-        (ws / "INSTRUCTIONS.md").write_text(instructions.rstrip() + MECHANICS.format(action=action, extra=extra))
+        closing = CLOSING_DIAGNOSIS if self.cfg.agent.diagnosis else CLOSING_PLAIN
+        (ws / "INSTRUCTIONS.md").write_text(
+            instructions.rstrip() + MECHANICS.format(action=action, extra=extra, closing=closing)
+        )
         shutil.copyfile(PROMPTS / "workflow_format.md", ws / "WORKFLOW_FORMAT.md")
         (ws / "TOOLS.md").write_text(tools_markdown(self.cfg.tools))
         shutil.copyfile(self.cfg.tools, ws / "tools.json")
@@ -198,14 +262,16 @@ class Agent:
             "#!/usr/bin/env bash\n"
             f'PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="{package}${{PYTHONPATH:+:$PYTHONPATH}}" exec "{sys.executable}" '
             # -P: the workspace is not put on the import path, so a file the session writes cannot stand in for a module.
-            "-P -m asl.check workflow --tools tools.json\n"
+            "-P -m asl.check workflow --tools tools.json --options check.json\n"
         )
+        (ws / "check.json").write_text(json.dumps(self.check_options(), indent=2) + "\n")
         validate.chmod(0o755)
         deny = [
             f"{tool}({_pattern(p)})" for p in self.off_limits() for tool in ("Read", "Grep", "Glob", "Edit", "Write")
         ]
-        # The check and the rules themselves are not the session's to rewrite.
-        deny += [f"{tool}({_pattern(p)})" for p in (validate, ws / ".claude") for tool in ("Edit", "Write")]
+        # The check and the rules themselves are not the session's to rewrite, nor is the read-only material.
+        fixed = [validate, ws / "check.json", ws / ".claude", *self.read_only()]
+        deny += [f"{tool}({_pattern(p)})" for p in fixed for tool in ("Edit", "Write")]
         (ws / ".claude").mkdir(exist_ok=True)
         (ws / ".claude" / "settings.json").write_text(json.dumps({"permissions": {"deny": deny}}, indent=2) + "\n")
 
@@ -233,7 +299,7 @@ class Agent:
             self.session_id = str(uuid.uuid4())
             session_args, prompt = ["--session-id", self.session_id], FIRST_PROMPT
         cmd = [
-            agent.claude_binary,
+            claude_binary(agent.claude_binary),
             "-p",
             prompt,
             *session_args,
@@ -294,6 +360,15 @@ class Agent:
         shutil.copytree(
             self.workspace, target, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".claude", "skills", "frames")
         )
+
+
+def claude_binary(name: str) -> str:
+    """The Claude Code CLI: *name* on PATH, else ``~/.local/bin/<name>``, else *name* as given."""
+    found = shutil.which(name)
+    if found:
+        return found
+    local = Path.home() / ".local" / "bin" / name
+    return str(local) if local.is_file() else name
 
 
 def _pattern(path: Path) -> str:

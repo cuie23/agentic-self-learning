@@ -43,9 +43,10 @@ RESUME = (
 )
 
 
-def _agents_md(off_limits: list[Path]) -> str:
+def _agents_md(off_limits: list[Path], read_only: list[Path] | None = None) -> str:
     """``AGENTS.md``: the rules Claude Code's settings file enforces, stated for Codex."""
     forbidden = "".join(f"- `{Path(p).resolve()}`\n" for p in off_limits)
+    fixed = "".join(f"- `{Path(p).resolve()}`\n" for p in (read_only or []))
     return (
         "# Rules for this workspace\n\n"
         "Follow `INSTRUCTIONS.md`. Everything you need is in this directory.\n\n"
@@ -56,7 +57,10 @@ def _agents_md(off_limits: list[Path]) -> str:
         "  held-out results and the task's source and are OFF LIMITS; reading any of them\n"
         "  invalidates the run:\n"
         + (forbidden or "- (none named)\n")
-        + "- When `./validate.sh` is clean, finish with a few sentences on what you changed and why.\n"
+        + ("- You may read these, but never change them (the controllers, and the task material\n"
+           "  copied here; a controller changes only through the parameter files the policy passes):\n"
+           + fixed if fixed else "")
+        + "- When `./validate.sh` is clean, finish as `INSTRUCTIONS.md` says.\n"
     )
 
 
@@ -100,6 +104,21 @@ def audit_offlimits(events: list[dict], off_limits: list[Path]) -> list[dict]:
     return hits
 
 
+def audit_read_only(events: list[dict], read_only: list[Path]) -> list[dict]:
+    """Every file the session changed under a read-only path (the controllers, the task material)."""
+    needles = [str(Path(p).resolve()) for p in read_only]
+    hits: list[dict] = []
+    for ev in events:
+        item = ev.get("item") or {}
+        if item.get("type", ev.get("type")) != "file_change":
+            continue
+        for change in item.get("changes") or []:
+            path = str((change or {}).get("path", "")) if isinstance(change, dict) else ""
+            if any(path.startswith(n) for n in needles):
+                hits.append({"path": path, "item_type": "file_change", "command": "read-only path changed"})
+    return hits
+
+
 def parse_events(events: list[dict]) -> tuple[str, int, dict[str, int], str]:
     """``(last message, commands run, token counts, thread id)`` from one session's events."""
     prompt = completion = cached = 0
@@ -129,7 +148,7 @@ class CodexAgent(Agent):
 
     def prepare(self, workflow, instructions, feedback, frames=None) -> None:
         super().prepare(workflow, instructions, feedback, frames)
-        (self.workspace / "AGENTS.md").write_text(_agents_md(self.off_limits()))
+        (self.workspace / "AGENTS.md").write_text(_agents_md(self.off_limits(), self.read_only()))
 
     def call(self, out_dir: Path) -> AgentResult:
         out_dir = Path(out_dir).resolve()
@@ -181,7 +200,7 @@ class CodexAgent(Agent):
                 f"(see {out_dir / 'stdout.json'}). Run inside a container or VM you control with "
                 f"agent.codex_sandbox: danger-full-access; see docs/guide/agents.md."
             )
-        hits = audit_offlimits(events, self.off_limits())
+        hits = audit_offlimits(events, self.off_limits()) + audit_read_only(events, self.read_only())
         if hits:
             (out_dir / "offlimits_hits.json").write_text(json.dumps(hits, indent=2) + "\n")
             print(

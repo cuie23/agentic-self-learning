@@ -900,7 +900,109 @@ THREADED = GoalFamily(
 )
 
 
-GOAL_FAMILIES: tuple[GoalFamily, ...] = (CONTAINMENT, ENCLOSURE, INSERTION, FRACTION, THREADED)
+# --------------------------------------------------------------- pose
+#
+# A goal-pose metric shape: ``pose/<object>`` is the verdict (the object within
+# the tolerance of its goal pose, settled), with siblings
+# ``pose/<object>/position_error_m`` and ``/angle_error_rad`` (the settled
+# errors), ``/start_position_error_m`` and ``/start_angle_error_rad``, and
+# ``/target`` ([qw, qx, qy, qz, x, y, z]); the tolerance is
+# ``tolerance/position_m`` and ``tolerance/angle_rad``. The angle is the
+# completion metric 2 acos(|<q, q_goal>|).
+#
+# Field mapping into :class:`GoalProgress`: ``object_name`` <- the object;
+# ``region_name`` <- "goal pose"; ``xy_distance_*_m`` <- the position error
+# (3-D, the slot the behaviour digest reads as distance to goal);
+# ``angle_error_*_rad`` <- the angle error; ``target_at`` and
+# ``target_rotation_wxyz`` <- the goal pose. The tracker gives the position
+# error at every step, and the verdict with the angle.
+
+_POSE_KEY = re.compile(r"^pose/([^/]+)$")
+
+
+def _number(value: Any) -> float | None:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _parse_pose(metrics: dict[str, Any]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for key, value in (metrics or {}).items():
+        match = _POSE_KEY.match(key) if isinstance(key, str) else None
+        if not match:
+            continue
+        name = match.group(1)
+
+        def sibling(suffix: str, name: str = name) -> Any:
+            return metrics.get(f"pose/{name}/{suffix}")
+
+        target = sibling("target")
+        out.append({
+            "object": name,
+            "ok": bool(value) if isinstance(value, (bool, int)) else None,
+            "position": _number(sibling("position_error_m")),
+            "angle": _number(sibling("angle_error_rad")),
+            "position_start": _number(sibling("start_position_error_m")),
+            "angle_start": _number(sibling("start_angle_error_rad")),
+            "target": [float(v) for v in target] if isinstance(target, list) and len(target) == 7 else [],
+            "tol_position": _number(metrics.get("tolerance/position_m")),
+            "tol_angle": _number(metrics.get("tolerance/angle_rad")),
+        })
+    return sorted(out, key=lambda g: g["object"])
+
+
+def _derive_pose(
+    extractor: FactExtractor,
+    goals: list[dict[str, Any]],
+    before: PointFacts,
+    after: PointFacts,
+    end_point: RawPoint,
+    metrics: dict[str, Any],
+) -> list[GoalProgress]:
+    del extractor, before, end_point, metrics
+    rows: list[GoalProgress] = []
+    for g in goals:
+        entity = after.entities.get(g["object"]) if after is not None else None
+        rows.append(GoalProgress(
+            family="pose",
+            object_name=g["object"],
+            region_name="goal pose",
+            satisfied=g["ok"],
+            fraction_end=1.0 if g["ok"] else 0.0,
+            xy_distance_start_m=g["position_start"],
+            xy_distance_end_m=g["position"],
+            angle_error_start_rad=g["angle_start"],
+            angle_error_end_rad=g["angle"],
+            target_at=g["target"][4:7],
+            target_rotation_wxyz=g["target"][:4],
+            tolerance_position_m=g["tol_position"],
+            tolerance_angle_rad=g["tol_angle"],
+            at_rest_end=entity.at_rest if entity is not None else None,
+        ))
+    return rows
+
+
+def _track_pose(goal: GoalProgress, manifest: dict, body_q):
+    """``pose`` at every step: position error, and the verdict with the angle."""
+    import numpy as np
+
+    pose = _pose_tape(manifest, goal.object_name, body_q)
+    if pose is None or len(goal.target_at) != 3:
+        return None
+    dist = np.linalg.norm(pose[:, :3] - np.asarray(goal.target_at), axis=1)
+    if len(goal.target_rotation_wxyz) != 4 or goal.tolerance_position_m is None or goal.tolerance_angle_rad is None:
+        return dist, None
+    target = np.asarray(goal.target_rotation_wxyz, dtype=np.float64)
+    target = target / np.linalg.norm(target)
+    wxyz = pose[:, [6, 3, 4, 5]]
+    wxyz = wxyz / np.linalg.norm(wxyz, axis=1, keepdims=True)
+    angle = 2.0 * np.arccos(np.clip(np.abs(wxyz @ target), 0.0, 1.0))
+    return dist, (dist <= goal.tolerance_position_m) & (angle <= goal.tolerance_angle_rad)
+
+
+POSE = GoalFamily(name="pose", parse=_parse_pose, derive=_derive_pose, track=_track_pose)
+
+
+GOAL_FAMILIES: tuple[GoalFamily, ...] = (CONTAINMENT, ENCLOSURE, INSERTION, FRACTION, THREADED, POSE)
 """Every metric shape the packet grades. Append families; never reorder —
 row order in a packet follows family order, and diffs should stay quiet."""
 

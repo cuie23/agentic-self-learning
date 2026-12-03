@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 __all__ = [
     "AgentConfig",
+    "WorkspaceFile",
     "Config",
     "ExecutionConfig",
     "FeedbackConfig",
@@ -47,6 +48,7 @@ class AgentConfig(BaseModel):
     """Extra environment for the session, ``$VAR`` expanded when it starts and recorded unexpanded.
     For example an Anthropic-compatible endpoint: ``ANTHROPIC_BASE_URL`` and ``ANTHROPIC_AUTH_TOKEN: $MY_KEY``."""
     claude_binary: str = "claude"
+    """Found on PATH, else in ~/.local/bin (where the Claude Code installer puts it)."""
     codex_binary: str = "codex"
     codex_sandbox: Literal["read-only", "workspace-write", "danger-full-access"] = "workspace-write"
     """``codex`` only: the session's sandbox. ``workspace-write`` limits writes, not reads; see docs/guide/agents.md."""
@@ -54,6 +56,9 @@ class AgentConfig(BaseModel):
     """``claude_code`` only: what the session may use. File work needs no shell; the one command is the validator.
     Claude Code also runs read-only shell commands (``ls``, ``cat``, ``grep``, ...) without asking."""
     timeout_s: float = 7200.0
+    diagnosis: bool = False
+    """End each round's summary with ``Diagnosis:`` (what the agent thinks went wrong and must change)
+    and ``Change:`` (what it changed), for the training log (``asl-log``)."""
 
     @model_validator(mode="after")
     def _default_model(self) -> AgentConfig:
@@ -127,8 +132,18 @@ class LoopConfig(BaseModel):
 
 
 class ExecutionConfig(BaseModel):
-    """How RoboSimStudio runs the graph."""
+    """How the graph is run: by RoboSimStudio, or in Drake with the C3 controllers (:mod:`asl.drake`)."""
 
+    backend: Literal["robosimstudio", "drake"] = "robosimstudio"
+    """``drake``: the task root holds Drake task documents and the controller server runs each episode."""
+    workers: int = 4
+    """``drake`` only: episodes run in parallel, one server process each."""
+    server_record: Path | None = None
+    """``drake`` only: the controller server's build record; defaults to ``controllers/build/server.json``."""
+    controllers_update: Literal["auto", "check", "off"] = "auto"
+    """``drake`` only, before a run: ``auto`` rebuilds the server when dairlib's branch head has moved since
+    it was built; ``check`` only reports it; ``off`` does neither. A server built from a local checkout is
+    never rebuilt."""
     device: str = "cuda:0"
     gpu: int | None = None
     """Sets CUDA_VISIBLE_DEVICES for the runner; ``None`` leaves it alone."""
@@ -143,6 +158,20 @@ class ExecutionConfig(BaseModel):
     bus_timeout: float = 900.0
     timeout_s: float = 3600.0
     """Wall-clock limit for one batch of episodes."""
+
+
+class WorkspaceFile(BaseModel):
+    """One file or directory staged into the workspace (``as`` names it there; default: its own name)."""
+
+    path: Path
+    as_: str | None = Field(default=None, alias="as")
+    note: str = ""
+
+    model_config = {"populate_by_name": True}
+
+    @property
+    def name(self) -> str:
+        return self.as_ or Path(self.path).name
 
 
 class Config(BaseModel):
@@ -164,6 +193,10 @@ class Config(BaseModel):
     A rule for the agent, not a sandbox: see docs/guide/agents.md."""
     workspace_root: Path | None = None
     """Where the agent's workspace is made; defaults to the system temp directory."""
+    workspace_files: list[WorkspaceFile] = Field(default_factory=list)
+    """Task material copied into the agent's workspace, read-only: a brief, models, default parameter files."""
+    forbidden_imports: list[str] = Field(default_factory=list)
+    """Modules a policy script may not import (the controllers are reached through tools only)."""
     agent: AgentConfig = Field(default_factory=AgentConfig)
     feedback: FeedbackConfig = Field(default_factory=FeedbackConfig)
     skills: SkillsConfig = Field(default_factory=SkillsConfig)
@@ -176,6 +209,12 @@ class Config(BaseModel):
         """A single episode id written bare (``train_episodes: 3``) reads as a number."""
         return str(v) if isinstance(v, int) and not isinstance(v, bool) else v
 
+    @model_validator(mode="after")
+    def _backend_conditions(self) -> Config:
+        if self.execution.backend == "drake" and "visual" in self.feedback.form:
+            raise ValueError("the drake backend records no video: drop 'visual' from feedback.form")
+        return self
+
     def rss(self) -> Path:
         repo = self.rss_repo or (
             Path(os.environ["ROBOSIMSTUDIO_REPO"]) if os.environ.get("ROBOSIMSTUDIO_REPO") else None
@@ -185,6 +224,7 @@ class Config(BaseModel):
         runner = Path(repo) / "scripts" / "bench_run.py"
         if not runner.is_file():
             raise FileNotFoundError(f"no RoboSimStudio runner at {runner}")
+
         return Path(repo).resolve()
 
 
@@ -217,7 +257,10 @@ def _yaml(text: str) -> object:
     return yaml.load(text, Loader=_Loader)
 
 
-PATH_FIELDS = (("task_root",), ("tools",), ("rss_repo",), ("out_root",), ("workspace_root",), ("skills", "path"))
+PATH_FIELDS = (
+    ("task_root",), ("tools",), ("rss_repo",), ("out_root",), ("workspace_root",), ("skills", "path"),
+    ("execution", "server_record"),
+)
 
 
 def _resolve_paths(doc: dict, base: Path) -> dict:
@@ -230,6 +273,9 @@ def _resolve_paths(doc: dict, base: Path) -> dict:
             node[keys[-1]] = str((base / node[keys[-1]]).resolve())
     if isinstance(doc.get("off_limits"), list):
         doc["off_limits"] = [p if Path(p).is_absolute() else str((base / p).resolve()) for p in doc["off_limits"]]
+    for item in doc.get("workspace_files") or []:
+        if isinstance(item, dict) and item.get("path") is not None and not Path(item["path"]).is_absolute():
+            item["path"] = str((base / item["path"]).resolve())
     return doc
 
 

@@ -13,12 +13,18 @@
 3. Every subgraph is ``"skill": "generated"``, and every script lives under
    the policy's directory: a policy carries its own code. A named skill would
    be resolved from a registry at run time, out of sight of this check.
+4. With ``--options``: no Python file in the policy imports a forbidden module
+   (the controllers are reached through tools only), and every parameter file
+   a tool call names by a literal path (a tools-file parameter with a
+   ``file_kind``) is a file in the policy or ``defaults/`` that the controller
+   server's own loader accepts.
 
 :func:`edit_size` measures how much one policy differs from the previous one,
 for the feedback's history table.
 
-``python -m asl.check WORKFLOW_DIR --tools tools.json`` prints the problems and
-exits 1 when there are any. The agent's ``validate.sh`` runs exactly this.
+``python -m asl.check WORKFLOW_DIR --tools tools.json [--options check.json]``
+prints the problems and exits 1 when there are any. The agent's
+``validate.sh`` runs exactly this.
 """
 
 from __future__ import annotations
@@ -30,13 +36,22 @@ import sys
 from pathlib import Path
 from typing import Any
 
-__all__ = ["check_workflow", "edit_size", "load_tools"]
+__all__ = ["check_options", "check_workflow", "edit_size", "load_file_params", "load_tools"]
 
 
 def load_tools(path: Path) -> dict[str, set[str]]:
     """``{tool name: its parameter names}`` from a tools file."""
     doc = json.loads(Path(path).read_text())
     return {t["name"]: {p["name"] for p in t.get("params") or []} for t in doc["tools"]}
+
+
+def load_file_params(path: Path) -> dict[str, dict[str, str]]:
+    """``{tool name: {parameter: file kind}}``: the parameters that name a parameter file."""
+    doc = json.loads(Path(path).read_text())
+    return {
+        t["name"]: {p["name"]: p["file_kind"] for p in t.get("params") or [] if p.get("file_kind")}
+        for t in doc["tools"]
+    }
 
 
 def _gap_issues(workflow_dir: Path) -> list[str]:
@@ -63,6 +78,131 @@ def _gap_issues(workflow_dir: Path) -> list[str]:
 def _not_imported(path: Path, node_id: str) -> None:
     """Stands in for gap's script import: a policy's code runs only when the policy runs."""
     raise ValueError(f"{Path(path).name} is not imported by the check")
+
+
+def _workflow_literals(doc: dict) -> list[tuple[str, str, dict[str, str]]]:
+    """``(where, tool, {argument: literal string})`` for every tool node and recovery step."""
+    out: list[tuple[str, str, dict[str, str]]] = []
+
+    def strings(inputs: Any) -> dict[str, str]:
+        return {k: v for k, v in _items(inputs) if isinstance(v, str)}
+
+    def nodes(where: str, table: Any) -> None:
+        for name, node in _items(table):
+            if not isinstance(node, dict):
+                continue
+            if node.get("type") == "tool":
+                out.append((f"{where}{name}", str(node.get("tool")), strings(node.get("inputs"))))
+            recovery = node.get("recovery")
+            for step in recovery if isinstance(recovery, list) else []:
+                if isinstance(step, dict):
+                    out.append((f"{where}{name} recovery", str(step.get("tool")), strings(step.get("inputs"))))
+
+    nodes("", doc.get("nodes"))
+    for sg_name, sg in _items(doc.get("subgraphs")):
+        if isinstance(sg, dict):
+            nodes(f"{sg_name}.", sg.get("nodes"))
+    return out
+
+
+def _script_literals(path: Path) -> list[tuple[str, str, dict[str, str]]]:
+    """``(where, tool, {keyword: literal string})`` for every ``ctx.tool`` call with a literal name."""
+    try:
+        tree = ast.parse(path.read_text(), filename=str(path))
+    except SyntaxError:
+        return []
+    out = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "tool"):
+            continue
+        first: Any = node.args[0] if node.args else None
+        if not (isinstance(first, ast.Constant) and isinstance(first.value, str)):
+            continue
+        literals = {
+            k.arg: k.value.value for k in node.keywords
+            if k.arg and isinstance(k.value, ast.Constant) and isinstance(k.value.value, str)
+        }
+        out.append((f"{path.name}:{node.lineno}", first.value, literals))
+    return out
+
+
+def _imports(path: Path) -> list[tuple[int, str]]:
+    """``(line, top-level module)`` for every import in a file, plus ``__import__``/``importlib`` use."""
+    try:
+        tree = ast.parse(path.read_text(), filename=str(path))
+    except SyntaxError:
+        return []
+    found: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            found += [(node.lineno, a.name.split(".")[0]) for a in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            found.append((node.lineno, node.module.split(".")[0]))
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "__import__":
+            found.append((node.lineno, "__import__"))
+    return found
+
+
+def check_options(workflow_dir: Path, tools_file: Path | None, options: dict | None) -> list[str]:
+    """Rule 4: forbidden imports, and the parameter files tool calls name."""
+    workflow_dir = Path(workflow_dir)
+    options = options or {}
+    errors: list[str] = []
+    forbidden = set(options.get("forbidden_imports") or [])
+    if forbidden:
+        forbidden |= {"importlib", "__import__"}
+        for file in sorted(workflow_dir.rglob("*.py")):
+            if "__pycache__" in file.parts:
+                continue
+            for line, module in _imports(file):
+                if module in forbidden:
+                    errors.append(
+                        f"{file.relative_to(workflow_dir)}:{line}: imports `{module}`, which policies may not use; "
+                        "reach the controllers through the tools in TOOLS.md"
+                    )
+    params = options.get("params")
+    if not params or tools_file is None:
+        return errors
+    kinds = load_file_params(tools_file)
+    try:
+        doc = json.loads((workflow_dir / "workflow.json").read_text())
+    except (OSError, json.JSONDecodeError):
+        return errors
+    calls = _workflow_literals(doc)
+    _, scripts = _calls(doc)
+    for script in dict.fromkeys(scripts):
+        if _inside(workflow_dir, script) and (workflow_dir / script).is_file():
+            calls += _script_literals(workflow_dir / script)
+    defaults = Path(params["defaults"]) if params.get("defaults") else None
+    checked: dict[tuple[str, str], str | None] = {}
+    for where, tool, literals in calls:
+        for arg, kind in (kinds.get(tool) or {}).items():
+            value = literals.get(arg)
+            if value is None:
+                continue
+            rel = Path(value)
+            if rel.is_absolute() or ".." in rel.parts:
+                errors.append(f"{where}: `{tool}` {arg}={value!r}: name parameter files relative to the policy, without '..'")
+                continue
+            if rel.parts and rel.parts[0] == "defaults":
+                base, rest = defaults, Path(*rel.parts[1:]) if len(rel.parts) > 1 else Path()
+            else:
+                base, rest = workflow_dir, rel
+            if base is None or not (base / rest).resolve().is_file() or not (base / rest).resolve().is_relative_to(base.resolve()):
+                errors.append(f"{where}: `{tool}` {arg}={value!r} is not a file in workflow/ (or defaults/)")
+                continue
+            key = (kind, str((base / rest).resolve()))
+            if key not in checked:
+                from .drake.server import server_info, validate_params
+
+                try:
+                    info = server_info(params.get("server_record"), verify=False)
+                    checked[key] = validate_params(params["task"], kind, Path(key[1]), info=info)
+                except (OSError, RuntimeError) as exc:
+                    checked[key] = f"CHECK NOT RUN: {exc}"
+            if checked[key]:
+                errors.append(f"{where}: `{tool}` {arg}={value!r}: {checked[key]}")
+    return errors
 
 
 def _calls(doc: dict) -> tuple[list[tuple[str, str, set[str]]], list[str]]:
@@ -119,8 +259,18 @@ def _script_calls(path: Path) -> tuple[list[tuple[str, str | None, set[str] | No
     return found, None
 
 
-def check_workflow(workflow_dir: Path, tools: dict[str, set[str]], *, run_gap: bool = True) -> list[str]:
-    """Every problem with the policy at *workflow_dir*; ``[]`` when it may run."""
+def check_workflow(
+    workflow_dir: Path,
+    tools: dict[str, set[str]],
+    *,
+    run_gap: bool = True,
+    tools_file: Path | None = None,
+    options: dict | None = None,
+) -> list[str]:
+    """Every problem with the policy at *workflow_dir*; ``[]`` when it may run.
+
+    *options* (forbidden imports, parameter-file checking) needs *tools_file* for the latter.
+    """
     workflow_dir = Path(workflow_dir)
     path = workflow_dir / "workflow.json"
     if not path.is_file():
@@ -167,6 +317,8 @@ def check_workflow(workflow_dir: Path, tools: dict[str, set[str]], *, run_gap: b
             errors.append(problem)
         for where, tool, args in found:
             judge(where, tool, args)
+    if options:
+        errors += check_options(workflow_dir, tools_file, options)
     return errors
 
 
@@ -257,6 +409,10 @@ def edit_size(prev_dir: Path, new_dir: Path) -> dict[str, int]:
     prev_edges, new_edges = _edge_set(prev_wf), _edge_set(new_wf)
     prev_bindings, new_bindings = _binding_map(prev_wf), _binding_map(new_wf)
     scripts = {k for k in prev.keys() & new.keys() if k.endswith(".py") and prev[k] != new[k]}
+    params = {
+        k for k in prev.keys() | new.keys()
+        if k.startswith("params/") and prev.get(k) != new.get(k)
+    }
 
     def loc(files: dict[str, bytes]) -> int:
         return sum(len(v.decode(errors="replace").splitlines()) for k, v in files.items() if k.endswith(".py"))
@@ -270,6 +426,7 @@ def edit_size(prev_dir: Path, new_dir: Path) -> dict[str, int]:
             {k for k in prev_bindings.keys() | new_bindings.keys() if prev_bindings.get(k) != new_bindings.get(k)}
         ),
         "scripts_changed": len(scripts),
+        "params_changed": len(params),
         "files_added": len(new.keys() - prev.keys()),
         "files_removed": len(prev.keys() - new.keys()),
         "loc_delta": loc(new) - loc(prev),
@@ -280,8 +437,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("workflow_dir", type=Path)
     parser.add_argument("--tools", type=Path, required=True)
+    parser.add_argument("--options", type=Path, default=None, help="forbidden imports and parameter-file checking (JSON)")
     args = parser.parse_args(argv)
-    errors = check_workflow(args.workflow_dir, load_tools(args.tools))
+    options = json.loads(args.options.read_text()) if args.options and args.options.is_file() else None
+    errors = check_workflow(args.workflow_dir, load_tools(args.tools), tools_file=args.tools, options=options)
     if errors:
         print("\n".join(f"ERROR {e}" for e in errors))
         return 1

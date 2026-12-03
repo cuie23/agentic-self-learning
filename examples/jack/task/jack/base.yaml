@@ -1,0 +1,41 @@
+# jack: reorient the jack to a goal pose with three TriFinger fingertips.
+# Read by asl.drake (sampler and evaluator); the agent reads ../../TASK.md.
+server_task: jack
+episode_seconds: 60
+settle_seconds: 1.0
+object_floor_z: -0.05         # an object below this fell off: the episode ends
+record_hz: 100
+seed_salt: 1
+objects:
+  jack:
+    # start: the reference simulation's (the server reports it)
+    jitter: {xy_m: 0.01, yaw_deg: 10}
+    mass_scale: [0.85, 1.15]       # the model's own mass, +-15%
+    friction_scale: [0.85, 1.15]   # the model's own friction, +-15%
+goal:
+  jack:
+    # One of the jack's stable orientations other than its starting support
+    # (as the reference's RandomizeFinalGoal draws), turned by a random world
+    # yaw, at a random x, y near the centre, resting.
+    choices:
+      - [0.88047623921714, 0.279848142333121, 0.364705199631, 0.115916895959295]
+      - [0.70455634261098, -0.060003000646865, 0.455768038939282, -0.5406250962371]
+      - [0.455768038939282, -0.54062509623716, 0.70455634261098, -0.060003000646866]
+      - [0.364705199631001, 0.115916895959295, 0.88047623921714, 0.279848142333121]
+      - [0.060003000646866, 0.70455634261098, 0.5406250962371, 0.45576803893928]
+      - [-0.27984814233312, 0.88047623921714, -0.115916895959295, 0.364705199631]
+      - [-0.82047323857028, 0.424708200277866, 0.17591989660616, 0.33985114297998]
+    yaw_deg: [0, 360]
+    position: [0.0, 0.0, 0.04072292788290108]
+    xy_box: [[-0.03, 0.03], [-0.03, 0.03]]
+tolerance: {position_m: 0.02, angle_rad: 0.1}
+defaults: ../../../../controllers/build/tasks/jack/defaults
+capture:
+  surface_z: 0.0
+  entities:
+    jack: {kind: object, body: capsule_1, extra_bodies: [capsule_2, capsule_3], bbox: [0.117, 0.117, 0.117], asset_type: jack}
+    ground: {kind: static, body: ground, asset_type: ground}
+  arms:
+    finger_1: {models: [finger_with_stage, fingertips], ee_body: fingertip_1, arm_coords: [0, 1, 2]}
+    finger_2: {models: [], ee_body: fingertip_2, arm_coords: [3, 4, 5]}
+    finger_3: {models: [], ee_body: fingertip_3, arm_coords: [6, 7, 8]}

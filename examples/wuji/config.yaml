@@ -1,0 +1,27 @@
+# Self-learning on the Wuji hand, in Drake. Build the controller server first
+# (controllers/README.md), then from the repository root:
+#   uv run asl-run --config examples/wuji/config.yaml
+name: wuji
+task: wuji/base
+task_root: task
+instruction: >-
+  turn the cube resting on the hand's palm by 180 degrees about the vertical,
+  leaving it resting on the palm where it started
+train_episodes: "0:6"
+eval_episodes: "20:26"
+tools: tools.json
+out_root: ../../outputs
+off_limits: [., ../../tests/fixtures]
+workspace_files:
+  - {path: TASK.md, note: "the task: goal, hand, models, state, contact pairs, parameter files"}
+  - {path: ../../controllers/build/tasks/wuji/models, as: models, note: "the hand, cube and contact-geometry models"}
+  - {path: ../../controllers/build/tasks/wuji/defaults, as: defaults, note: "the reference parameter files (tools read them as defaults/<file>)"}
+  - {path: ../../controllers/build/source/wuji, as: controllers_src, note: "the controllers' source, to read"}
+forbidden_imports: [pydrake, pyc3, pydairlib, asl, subprocess, ctypes, multiprocessing, socket]
+# The contact-implicit-control skill: offered (with its source), never required.
+skills: {path: ../../skill_library, mode: full}
+
+agent: {kind: claude_code, model: claude-opus-5-5, max_turns: 80, diagnosis: true}
+feedback: {form: [state, relations], spatial: parts, granularity: semantic}
+loop: {iterations: 6, eval_every: 2, perfect_streak: 2, max_usd: 25.0, fix_rounds: 2}
+execution: {backend: drake, workers: 4, timeout_s: 5400}

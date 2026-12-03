@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.14'",
@@ -16,6 +16,11 @@ overrides = [
     { name = "pyopengl", specifier = ">=3.1.7" },
     { name = "robosuite", marker = "sys_platform == 'never'" },
 ]
+
+[[manifest.dependency-metadata]]
+name = "opencv-python"
+version = "5.0.0.93"
+requires-dist = ["numpy"]
 
 [[package]]
 name = "absl-py"
@@ -37,6 +42,10 @@ dependencies = [
     { name = "numpy" },
     { name = "pydantic" },
     { name = "pyyaml" },
+]
+
+[package.optional-dependencies]
+rss = [
     { name = "robosimstudio", extra = ["gap"] },
 ]
 
@@ -54,8 +63,9 @@ requires-dist = [
     { name = "numpy", specifier = ">=1.26" },
     { name = "pydantic", specifier = ">=2" },
     { name = "pyyaml", specifier = ">=6" },
-    { name = "robosimstudio", extras = ["gap"], git = "https://github.com/robosimstudio/robosimstudio.git?rev=87b5e32c8a79c343e4583fcb42bb8eddfb39b83f" },
+    { name = "robosimstudio", extras = ["gap"], marker = "extra == 'rss'", git = "https://github.com/robosimstudio/robosimstudio.git?rev=87b5e32c8a79c343e4583fcb42bb8eddfb39b83f" },
 ]
+provides-extras = ["rss"]
 
 [package.metadata.requires-dev]
 dev = [

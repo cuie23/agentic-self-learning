@@ -124,6 +124,14 @@ class GoalProgress(BaseModel):
     at_rest_end: bool | None = None
     target_at: list[float] = Field(default_factory=list)
     """The goal's own target point [m, world], when the evaluator publishes one."""
+    target_rotation_wxyz: list[float] = Field(default_factory=list)
+    """``pose``: the goal orientation, [w, x, y, z]."""
+    angle_error_start_rad: float | None = None
+    """``pose``: the object's angle from its goal orientation at the start."""
+    angle_error_end_rad: float | None = None
+    """``pose``: the object's angle from its goal orientation at the end (after the settle)."""
+    tolerance_position_m: float | None = None
+    tolerance_angle_rad: float | None = None
     closest_approach_m: float | None = None
     """Nearest the goal geometry came to holding over the episode.
 

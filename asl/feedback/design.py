@@ -73,6 +73,7 @@ GOAL_VERBS = {
     "enclosure": "encloses",
     "threaded": "threaded through",
     "insertion": "seated in",
+    "pose": "at",
 }
 
 
@@ -726,6 +727,8 @@ def _goal_numbers(unit: Unit, arm: Condition, ep: EpisodeFeedback, goal: GoalPro
     lines: list[str] = []
     if goal.family == "fraction":
         return [f"{goal.object_name} = {goal.fraction_end:.2f} at the end."] if final else []
+    if goal.family == "pose":
+        return _pose_numbers(unit, arm, goal, subject, final=final)
     if goal.family == "containment":
         if final:
             if goal.xy_distance_end_m is not None:
@@ -756,6 +759,31 @@ def _goal_numbers(unit: Unit, arm: Condition, ep: EpisodeFeedback, goal: GoalPro
             if reading is not None and reading.get("distance_m") is not None:
                 lines.append(f"{goal.object_name} to {goal.region_name}: {reading['distance_m']:.3f} m.")
     return lines
+
+
+def _pose_numbers(unit: Unit, arm: Condition, goal: GoalProgress, subject: str, *, final: bool) -> list[str]:
+    """``state`` for a goal pose: position and angle error, the goal itself at ``frames`` and above."""
+    if not final:
+        reading = _goal_reading(unit, goal)
+        if reading is not None and reading.get("distance_m") is not None:
+            return [f"{subject} is {reading['distance_m']:.3f} m from its goal position."]
+        return []
+    bits = []
+    if goal.xy_distance_end_m is not None:
+        bits.append(f"{goal.xy_distance_end_m:.3f} m")
+    if goal.angle_error_end_rad is not None:
+        bits.append(f"{goal.angle_error_end_rad:.3f} rad")
+    if not bits:
+        return []
+    line = f"{subject} ended {' and '.join(bits)} from its goal pose"
+    if len(goal.target_at) == 3:
+        line += f" (goal position {_xyz(goal.target_at)}"
+        if arm.level >= 1 and len(goal.target_rotation_wxyz) == 4:
+            line += f", orientation [w, x, y, z] {_vec([round(v, 3) for v in goal.target_rotation_wxyz])}"
+        line += ")"
+    if goal.tolerance_position_m is not None and goal.tolerance_angle_rad is not None:
+        line += f"; the tolerance is {goal.tolerance_position_m:.3f} m and {goal.tolerance_angle_rad:.2f} rad"
+    return [line + "."]
 
 
 def _part_geometry(goal: GoalProgress) -> list[str]:

@@ -6,8 +6,6 @@ readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "Apache-2.0" }
 dependencies = [
-  # The simulator with its task documents, evaluator and GaP connector.
-  "robosimstudio[gap]",
   # The graph runtime the policy is written for.
   "graph-as-policy",
   "graph-as-policy-core",
@@ -18,6 +16,12 @@ dependencies = [
   "imageio[ffmpeg]",
 ]
 
+[project.optional-dependencies]
+# RoboSimStudio, with its task documents, evaluator and GaP connector: the
+# simulator of every task but the Drake ones (examples/block_ramp, jack, wuji),
+# whose controllers and simulation are the C++ server in controllers/.
+rss = ["robosimstudio[gap]"]
+
 [project.urls]
 Homepage = "https://github.com/graph-robots/agentic-self-learning"
 RoboSimStudio = "https://github.com/robosimstudio/robosimstudio"
@@ -27,6 +31,7 @@ graph-as-policy = "https://github.com/graph-robots/graph-as-policy"
 asl-run = "asl.__main__:main"
 asl-rollout = "asl.__main__:rollout"
 asl-feedback = "asl.feedback.__main__:main"
+asl-log = "asl.tasklog:main"
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.5"]
@@ -50,6 +55,13 @@ override-dependencies = [
   "bddl; sys_platform == 'never'",
   "mujoco~=3.15.0",
 ]
+
+# opencv-python 5.0.0.93 is an sdist only, reached only through LIBERO (never
+# installed, above); its metadata is given here so locking need not build it.
+[[tool.uv.dependency-metadata]]
+name = "opencv-python"
+version = "5.0.0.93"
+requires-dist = ["numpy"]
 
 [build-system]
 requires = ["hatchling"]

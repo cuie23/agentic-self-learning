@@ -1,0 +1,29 @@
+# wuji: turn the cube on the palm of the right Wuji hand by 180 degrees about
+# the vertical. Read by asl.drake (sampler and evaluator); the agent reads
+# ../../TASK.md.
+server_task: wuji
+episode_seconds: 60
+settle_seconds: 1.0
+object_floor_z: -0.05         # an object below this fell off: the episode ends
+record_hz: 100
+seed_salt: 2
+objects:
+  cube:
+    # start: the reference simulation's (the server reports it)
+    jitter: {xy_m: 0.002, yaw_deg: 5}
+    mass_scale: [0.85, 1.15]       # the model's own mass, +-15%
+    friction_scale: [0.85, 1.15]   # the model's own friction, +-15%
+goal:
+  cube:
+    position: start                     # where it starts
+    orientation: start
+    yaw_deg: [180, 180]                 # turned half a turn about world z
+tolerance: {position_m: 0.02, angle_rad: 0.1}
+defaults: ../../../../controllers/build/tasks/wuji/defaults
+capture:
+  surface_z: 0.0
+  entities:
+    cube: {kind: object, body: cube, bbox: [0.04, 0.04, 0.04], asset_type: cube}
+  arms:
+    hand: {models: [wujihand2_1-right], ee_body: r_middle_finger_tip,
+           arm_coords: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]}

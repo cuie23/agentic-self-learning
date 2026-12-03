@@ -69,8 +69,25 @@ def build_command(
     capture: bool = True,
     cameras: list[str] | None = None,
 ) -> list[str]:
-    """The ``scripts/bench_run.py`` argv for one batch. Every path is absolute: the runner's cwd is RSS."""
+    """The runner's argv for one batch. Every path is absolute: the runner's cwd is RSS (or this repo, for Drake)."""
     ex = cfg.execution
+    if ex.backend == "drake":
+        cmd = [
+            sys.executable, "-m", "asl.drake.bench",
+            "--task-root", str(Path(cfg.task_root).resolve()),
+            "--task", cfg.task,
+            "--graph", str(Path(graph_dir).resolve()),
+            "--episodes", episodes,
+            "--out", str(Path(out_dir).resolve()),
+            "--name", name,
+            "--instruction", cfg.instruction,
+            "--workers", str(int(ex.workers)),
+        ]
+        if capture:
+            cmd.append("--capture-state")
+        if ex.server_record:
+            cmd += ["--server-record", str(ex.server_record)]
+        return cmd
     cmd = [
         sys.executable,
         str(cfg.rss() / "scripts" / "bench_run.py"),
@@ -139,7 +156,10 @@ def run_batch(
     out_dir.mkdir(parents=True, exist_ok=True)
     shutil.rmtree(out_dir / name, ignore_errors=True)
     env = dict(os.environ)
-    rss = str(cfg.rss())
+    if cfg.execution.backend == "drake":
+        rss = str(Path(__file__).resolve().parent.parent)  # this repository: the runner is asl.drake.bench
+    else:
+        rss = str(cfg.rss())
     env["PYTHONPATH"] = os.pathsep.join(p for p in (rss, env.get("PYTHONPATH", "")) if p)
     env.setdefault("HF_HUB_OFFLINE", "1")
     if cfg.execution.gpu is not None:
@@ -162,5 +182,11 @@ def run_batch(
     batch = read_batch(out_dir / name)
     batch.requested = len(episode_ids(episodes))
     if not batch.rows:
-        raise RuntimeError(f"the runner wrote no results for {name}; see {log}")
+        hint = ""
+        if cfg.execution.backend == "robosimstudio":
+            import importlib.util
+
+            if importlib.util.find_spec("robosimstudio") is None:
+                hint = " (RoboSimStudio is not installed in this environment: `uv sync --extra rss`)"
+        raise RuntimeError(f"the runner wrote no results for {name}; see {log}{hint}")
     return batch

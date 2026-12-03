@@ -43,6 +43,12 @@ def rollout(argv: list[str] | None = None) -> int:
     from .runner import run_batch
 
     cfg = load_config(args.config, args.set)
+    if cfg.execution.backend == "drake":
+        from .drake.update import ensure_current
+
+        args.out.mkdir(parents=True, exist_ok=True)
+        print(ensure_current(cfg.execution.controllers_update, cfg.execution.server_record,
+                             args.out / "controllers_build.log"))
     batch = run_batch(cfg, args.graph, args.episodes or cfg.eval_episodes, args.out, "rollout", record=True)
     print(f"{batch.successes}/{batch.n} succeeded -> {batch.run_dir}")
     return 0

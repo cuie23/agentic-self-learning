@@ -1,0 +1,114 @@
+# The controller server: Drake simulation, OSC, LCSFactory and C3 behind a
+# JSON-lines protocol. Built inside a dairlib checkout with
+# --inject_repository (see build.sh), so dairlib, c3 (with dairlib's patches)
+# and Drake come from that checkout's pinned modules. List dairlib deps before
+# c3: both have systems/framework/*.h, and include order picks the header.
+
+cc_library(
+    name = "json",
+    hdrs = ["third_party/nlohmann/json.hpp", "src/json_util.h"],
+)
+
+cc_library(
+    name = "c3_pipeline",
+    srcs = ["src/c3_pipeline.cc"],
+    hdrs = ["src/c3_pipeline.h"],
+    deps = [
+        ":json",
+        "@dairlib//common:quaternion_error_hessian",
+        "@dairlib//common:update_context",
+        "@dairlib//examples/sampling_c3/parameter_headers:sampling_c3_options",
+        "@dairlib//lcmtypes:lcmt_robot",
+        "@dairlib//systems/controllers:LLM_c3_controller",
+        "@c3//:libc3",
+        "@drake//:drake_shared_library",
+    ],
+)
+
+cc_library(
+    name = "sim_util",
+    srcs = ["src/sim_util.cc"],
+    hdrs = ["src/sim_util.h", "src/task.h", "src/task_base.h"],
+    deps = [
+        ":c3_pipeline",
+        ":json",
+        "@dairlib//common:find_resource",
+        "@c3//:libc3",
+        "@drake//:drake_shared_library",
+    ],
+)
+
+cc_library(
+    name = "block_ramp_task",
+    srcs = ["src/block_ramp_task.cc"],
+    deps = [
+        ":c3_pipeline",
+        ":sim_util",
+        "@dairlib//examples/sampling_c3:sampling_c3_utils",
+        "@dairlib//examples/sampling_c3/parameter_headers:osc_params",
+        "@dairlib//examples/sampling_c3/parameter_headers:franka_sim_params",
+        "@dairlib//lcm:lcm_trajectory_saver",
+        "@dairlib//solvers:solver_options_io",
+        "@dairlib//systems/controllers:end_effector_tilt",
+        "@dairlib//systems/controllers/osc:operational_space_control",
+        "@dairlib//systems/trajectory_optimization:lcm_trajectory_systems",
+        "@dairlib//systems/framework:vector",
+        "@c3//:libc3",
+        "@drake//:drake_shared_library",
+    ],
+    alwayslink = True,
+)
+
+cc_library(
+    name = "jack_task",
+    srcs = ["src/jack_task.cc"],
+    deps = [
+        ":c3_pipeline",
+        ":sim_util",
+        "@dairlib//examples/trifinger_LLM:trifinger_utils",
+        "@dairlib//examples/trifinger_LLM:osc_controller_support",
+        "@dairlib//lcm:lcm_trajectory_saver",
+        "@c3//:libc3",
+        "@drake//:drake_shared_library",
+    ],
+    alwayslink = True,
+)
+
+cc_library(
+    name = "wuji_task",
+    srcs = ["src/wuji_task.cc"],
+    deps = [
+        ":c3_pipeline",
+        ":sim_util",
+        "@dairlib//examples/wuji:wuji_utils",
+        "@dairlib//examples/wuji:wuji_reduced_model",
+        "@dairlib//examples/wuji:wuji_fingertip_model",
+        "@dairlib//examples/wuji:osc_controller_support",
+        "@dairlib//lcm:lcm_trajectory_saver",
+        "@c3//:libc3",
+        "@drake//:drake_shared_library",
+    ],
+    alwayslink = True,
+)
+
+cc_binary(
+    name = "asl_c3_server",
+    srcs = ["src/server.cc"],
+    data = [
+        "@dairlib//examples/sampling_c3:urdfs",
+        "@dairlib//examples/sampling_c3:all_example_params_yamls",
+        "@drake_models//:franka_description",
+        "@dairlib//examples/trifinger_LLM:assets",
+        "@dairlib//examples/wuji:assets",
+    ],
+    linkopts = [
+        "-L/lib/x86_64-linux-gnu",
+        "-lopenblas",
+    ],
+    deps = [
+        ":block_ramp_task",
+        ":jack_task",
+        ":wuji_task",
+        ":json",
+    ],
+)
