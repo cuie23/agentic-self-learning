@@ -11,6 +11,8 @@
 
 #include <Eigen/Dense>
 
+#include "drake/geometry/meshcat.h"
+
 #include "src/c3_pipeline.h"
 #include "src/json_util.h"
 
@@ -54,6 +56,11 @@ class Task {
   virtual json DumpTape(const json& args) = 0;
   /// Loads a parameter file of the named kind and reports what is wrong with it.
   virtual json ValidateParams(const std::string& kind, const std::string& path) = 0;
+  /// Draw every episode to this Meshcat from now on.
+  void EnableMeshcat(std::shared_ptr<drake::geometry::Meshcat> meshcat) { meshcat_ = std::move(meshcat); }
+
+ protected:
+  std::shared_ptr<drake::geometry::Meshcat> meshcat_;
 };
 
 std::unique_ptr<Task> MakeBlockRampTask();

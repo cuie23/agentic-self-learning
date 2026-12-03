@@ -12,6 +12,8 @@
 //
 //   asl_c3_server --task block_ramp
 //   asl_c3_server --task block_ramp --validate c3 /abs/path/c3_options.yaml
+//   asl_c3_server --task block_ramp --meshcat     (draws the episode to a Meshcat on localhost;
+//                                                  the ready message carries its URL)
 //
 // Run it from a dairlib checkout: dairlib resolves its models and parameter
 // files from there.
@@ -21,6 +23,8 @@
 #include <cstring>
 #include <iostream>
 #include <string>
+
+#include "drake/geometry/meshcat.h"
 
 #include "src/json_util.h"
 #include "src/task.h"
@@ -57,9 +61,11 @@ asl::json Dispatch(asl::Task& task, const std::string& method, const asl::json& 
 
 int main(int argc, char** argv) {
   std::string task_name, validate_kind, validate_path;
+  bool meshcat = false;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--task" && i + 1 < argc) task_name = argv[++i];
+    else if (a == "--meshcat") meshcat = true;
     else if (a == "--validate" && i + 2 < argc) {
       validate_kind = argv[++i];
       validate_path = argv[++i];
@@ -90,7 +96,19 @@ int main(int argc, char** argv) {
       return 1;
     }
   }
-  send({{"id", nullptr}, {"ok", true}, {"result", {{"ready", task_name}}}});
+  asl::json ready = {{"ready", task_name}};
+  if (meshcat) {
+    try {
+      drake::geometry::MeshcatParams params;
+      params.host = "localhost";
+      auto viewer = std::make_shared<drake::geometry::Meshcat>(params);
+      ready["meshcat"] = viewer->web_url();
+      task->EnableMeshcat(viewer);
+    } catch (const std::exception& e) {
+      ready["meshcat_error"] = e.what();
+    }
+  }
+  send({{"id", nullptr}, {"ok", true}, {"result", ready}});
   std::string line;
   while (std::getline(std::cin, line)) {
     if (line.empty()) continue;

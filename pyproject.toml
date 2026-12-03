@@ -32,6 +32,7 @@ asl-run = "asl.__main__:main"
 asl-rollout = "asl.__main__:rollout"
 asl-feedback = "asl.feedback.__main__:main"
 asl-log = "asl.tasklog:main"
+asl-watch = "asl.drake.watch:main"
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.5"]

@@ -172,6 +172,12 @@ class ExecutionConfig(BaseModel):
     """``drake`` only: episodes run in parallel, one server process each."""
     server_record: Path | None = None
     """``drake`` only: the controller server's build record; defaults to ``controllers/build/server.json``."""
+    visualize: int = 0
+    """``drake`` only: draw this many episodes of every batch (the lowest ids) live in Meshcat,
+    Drake's browser viewer, with the goal pose marked; ``asl-watch`` shows them side by side."""
+    record_replay: bool = False
+    """``drake`` only: save each visualized episode as ``<episode>/replay.html``, a standalone page
+    to scrub through afterwards (a few MB each)."""
     controllers_update: Literal["auto", "check", "off"] = "auto"
     """``drake`` only, before a run: ``auto`` rebuilds the server when dairlib's branch head has moved since
     it was built; ``check`` only reports it; ``off`` does neither. A server built from a local checkout is

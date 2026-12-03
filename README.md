@@ -168,6 +168,7 @@ uv sync --python 3.12                             # no RoboSimStudio needed (no 
 controllers/build.sh
 uv run asl-run --config examples/block_ramp/config.yaml
 uv run asl-log outputs/block_ramp/<timestamp>     # per iteration: metrics and the agent's diagnosis
+uv run asl-watch                                  # live episodes side by side at http://localhost:8800
 ```
 
 See [docs/guide/drake.md](docs/guide/drake.md) and

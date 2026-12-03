@@ -255,3 +255,43 @@ def test_the_training_log_reports_metrics_and_the_agents_diagnosis(tmp_path):
     assert "## k=0: train 0/1, held-out 0/2" in text
     assert "the push missed the face." in text and "moved the start." in text
     assert (run / "training_log.jsonl").read_text().count("\n") == 2
+
+
+# ------------------------------------------------------------------ live viewers
+def test_live_viewers_register_list_and_expire(tmp_path, monkeypatch):
+    from asl.drake import viewers
+
+    monkeypatch.setenv("ASL_VIEWER_DIR", str(tmp_path))
+    path = viewers.register({"url": "http://localhost:7000", "task": "jack/base", "batch": "train", "episode": 3})
+    (tmp_path / "999999999-1.json").write_text(json.dumps({"pid": 999999999, "url": "x", "episode": 1}))
+    live = viewers.live_viewers()
+    assert [v["episode"] for v in live] == [3] and live[0]["url"] == "http://localhost:7000"
+    assert not (tmp_path / "999999999-1.json").exists()  # a dead process's entry is dropped
+    viewers.unregister(path)
+    assert viewers.live_viewers() == []
+
+
+def test_the_watch_page_serves_the_registry(tmp_path, monkeypatch):
+    import threading
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    from asl.drake import viewers, watch
+
+    monkeypatch.setenv("ASL_VIEWER_DIR", str(tmp_path))
+    viewers.register({"url": "http://localhost:7001", "task": "wuji/base", "batch": "eval", "episode": 0})
+    server = ThreadingHTTPServer(("localhost", 0), watch._Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://localhost:{server.server_address[1]}"
+    try:
+        assert "asl-watch" in urllib.request.urlopen(base + "/").read().decode()
+        listed = json.loads(urllib.request.urlopen(base + "/viewers.json").read())
+        assert [v["task"] for v in listed] == ["wuji/base"]
+    finally:
+        server.shutdown()
+
+
+def test_visualize_reaches_the_drake_runner(tmp_path):
+    cfg = load_config(EXAMPLES / "jack" / "config.yaml", ["execution.record_replay=true"])
+    cmd = build_command(cfg, tmp_path, "0:6", tmp_path / "out", "train")
+    assert cmd[cmd.index("--visualize") + 1] == "6" and "--record-replay" in cmd

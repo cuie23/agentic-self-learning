@@ -31,6 +31,10 @@ const std::vector<std::string> kJackBodies{"capsule_1", "capsule_2", "capsule_3"
 
 class JackTask final : public TaskBase {
  public:
+  std::pair<Eigen::Vector3d, Eigen::Vector3d> CameraView() const override {
+    return {Eigen::Vector3d(0.38, -0.44, 0.40), Eigen::Vector3d(0.0, 0.0, 0.04)};
+  }
+
   JackTask() : settings_("", "jack") {
     object_names_ = {"jack"};
     reduced_ = std::make_unique<tf::ReducedModel>(settings_.controller.object_models.at(0),
@@ -93,7 +97,7 @@ class JackTask final : public TaskBase {
   }
 
   json Reset(const json& args) override {
-    sim_ = std::make_unique<SimCore>(settings_.sim.dt);
+    sim_ = NewSim(settings_.sim.dt);
     robot_ = tf::AddRobot(sim_->plant, sim_->scene_graph);
     jack_ = tf::AddCubeAndGround(sim_->plant, false, kJackSim);
     sim_->Finish(robot_);
@@ -127,6 +131,7 @@ class JackTask final : public TaskBase {
     message_ = WaypointMessage(json::array({{{"t", 0.0}, {"fingertips", ToJson(Tips())}}}));
     restamp_ = true;
     Record(command_, true);
+    StartViz(args);
     return GetState(json::object());
   }
 

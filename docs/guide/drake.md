@@ -20,6 +20,25 @@ A config selects the backend with `execution.backend: drake`; the loop,
 the feedback conditions and the reports are the same as for any task. Video
 is not recorded, so the `visual` feedback form is refused.
 
+## Watching episodes
+
+With `execution.visualize: N` (the examples use 6) the first N episodes of
+every batch each draw to their own Meshcat, Drake's browser viewer, on a
+free localhost port from 7000, with the goal pose marked (a translucent green
+box and an x/y/z triad). Watch them side by side:
+
+```bash
+uv run asl-watch          # http://localhost:8800: one to four per row; new episodes appear as they start
+```
+
+The dashboard lists every live viewer on the machine, training and held-out,
+across parallel runs; filter by task, iteration or batch, and open any pane
+in its own tab from its title. A viewer shows the simulation as it is
+computed (Drake's step rate, not wall-clock time). `execution.record_replay:
+true` also saves each visualized episode as `<episode>/replay.html`, a
+standalone page to scrub through afterwards (5 to 7 MB each). On a remote
+machine, forward port 8800 and the viewer ports (7000 up) to your browser.
+
 ## What the agent gets
 
 | | |

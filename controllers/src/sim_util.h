@@ -9,6 +9,8 @@
 
 #include <Eigen/Dense>
 
+#include "drake/geometry/meshcat.h"
+#include "drake/geometry/meshcat_visualizer.h"
 #include "drake/geometry/scene_graph.h"
 #include "drake/geometry/scene_graph_inspector.h"
 #include "drake/multibody/plant/multibody_plant.h"
@@ -30,6 +32,9 @@ struct SimCore {
   std::unique_ptr<drake::systems::Simulator<double>> simulator;
   drake::systems::Context<double>* plant_context = nullptr;
   drake::systems::FixedInputPortValue* actuation = nullptr;
+  /// When set before Finish, the scene is drawn to this Meshcat as the simulation steps.
+  std::shared_ptr<drake::geometry::Meshcat> meshcat;
+  drake::geometry::MeshcatVisualizer<double>* visualizer = nullptr;
 
   /// Finalizes the plant and builds the diagram; `actor` is the actuated instance.
   void Finish(drake::multibody::ModelInstanceIndex actor);

@@ -87,6 +87,10 @@ def build_command(
             cmd.append("--capture-state")
         if ex.server_record:
             cmd += ["--server-record", str(ex.server_record)]
+        if ex.visualize:
+            cmd += ["--visualize", str(int(ex.visualize))]
+            if ex.record_replay:
+                cmd.append("--record-replay")
         return cmd
     cmd = [
         sys.executable,

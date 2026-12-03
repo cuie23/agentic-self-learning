@@ -46,3 +46,4 @@ execution:
   backend: drake
   workers: 6
   timeout_s: 3600
+  visualize: 6        # episodes per batch drawn live in Meshcat; watch with asl-watch

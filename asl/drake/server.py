@@ -51,7 +51,7 @@ class ControllerServer:
     """One running ``asl_c3_server``; :meth:`call` sends a request and waits for its answer."""
 
     def __init__(self, task: str, *, info: dict[str, Any] | None = None, log: Path | None = None,
-                 timeout_s: float = 300.0) -> None:
+                 timeout_s: float = 300.0, meshcat: bool = False) -> None:
         self.info = info or server_info()
         self.task = task
         self.timeout_s = float(timeout_s)
@@ -59,7 +59,7 @@ class ControllerServer:
         env = dict(os.environ)
         env.setdefault("OMP_NUM_THREADS", "4")
         self._proc = subprocess.Popen(
-            [self.info["binary"], "--task", task],
+            [self.info["binary"], "--task", task, *(["--meshcat"] if meshcat else [])],
             cwd=self.info["cwd"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -72,6 +72,8 @@ class ControllerServer:
         hello = self._read()
         if not hello.get("ok"):
             raise ServerError(f"the controller server did not start: {hello.get('error')}")
+        self.meshcat_url: str | None = (hello.get("result") or {}).get("meshcat")
+        """The episode's live viewer, when started with ``meshcat``."""
 
     def _read(self) -> dict[str, Any]:
         line: list[str] = []

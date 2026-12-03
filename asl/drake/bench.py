@@ -91,6 +91,7 @@ def run_episode(job: dict[str, Any]) -> dict[str, Any]:
     from .connector import DrakeConnector
     from .server import ControllerServer, server_info
     from .spec import load_spec
+    from .viewers import register, unregister
 
     episode_id = int(job["episode_id"])
     out = Path(job["out"])
@@ -112,14 +113,30 @@ def run_episode(job: dict[str, Any]) -> dict[str, Any]:
     w0 = time.time()
     graph_result: dict[str, Any] = {}
     server = None
+    viewer = None
     try:
         server = ControllerServer(spec.server_task, info=server_info(job.get("server_record"), verify=False),
-                                  log=ep_dir / "server.log", timeout_s=float(job.get("call_timeout_s", 300)))
+                                  log=ep_dir / "server.log", timeout_s=float(job.get("call_timeout_s", 300)),
+                                  meshcat=bool(job.get("visualize")))
         # Starts the document leaves out are the reference simulation's own.
         draw = spec.draw(episode_id, initial=server.call("describe").get("initial_objects"))
         row["sampled"] = {"objects": draw.objects, "mass_scale": draw.mass_scale,
                           "friction_scale": draw.friction_scale, "goals": draw.goals}
-        server.call("reset", **draw.reset_args())
+        reset = draw.reset_args()
+        if server.meshcat_url:
+            sizes = {name: e.get("bbox") for name, e in (spec.capture.get("entities") or {}).items()}
+            reset["goal_markers"] = [{"name": name, "pose": q, "size": sizes.get(name) or [0.04, 0.04, 0.04]}
+                                     for name, q in draw.goals.items()]
+            reset["record_replay"] = bool(job.get("record_replay"))
+            out_dir = Path(job["out"])
+            viewer = register({
+                "url": server.meshcat_url, "task": job["task"], "batch": out_dir.name,
+                "iteration": out_dir.parent.name if out_dir.parent.name.startswith("k") else "",
+                "run": str(out_dir.parent.parent.parent.name) if out_dir.parent.name.startswith("k") else "",
+                "episode": episode_id,
+            })
+            (ep_dir / "viewer.txt").write_text(server.meshcat_url + "\n")
+        server.call("reset", **reset)
         conn = DrakeConnector(server, spec, draw, policy_dir=Path(job["graph"]), defaults_dir=spec.defaults_dir())
         result = gap.execute(str(Path(job["graph"]).resolve()), conn, skills=[], trace_dir=str(trace_dir),
                              checkpoints="off")
@@ -144,7 +161,10 @@ def run_episode(job: dict[str, Any]) -> dict[str, Any]:
         state = server.call("sim.get_state")
         final = {name: obj["q"] for name, obj in state["objects"].items()}
         tape = ep_dir / "tape"
-        server.call("tape.dump", dir=str(tape))
+        dump: dict[str, Any] = {"dir": str(tape)}
+        if server.meshcat_url and job.get("record_replay"):
+            dump["replay"] = str(ep_dir / "replay.html")
+        server.call("tape.dump", **dump)
         t = np.load(tape / "t.npy")
         metrics = _metrics(spec, draw, tape, final, t)
         metrics["c3/solves"] = conn.recorder.calls.get("c3.solve", 0)
@@ -170,6 +190,7 @@ def run_episode(job: dict[str, Any]) -> dict[str, Any]:
         graph_result.setdefault("graph_error", row["termination_reason"])
         graph_result.setdefault("graph_traceback", traceback.format_exc()[-4000:])
     finally:
+        unregister(viewer)
         if server is not None:
             server.close()
     row["wall_s"] = round(time.time() - w0, 3)
@@ -204,6 +225,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--keep-tape", action="store_true")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--server-record", default=None)
+    ap.add_argument("--visualize", type=int, default=0,
+                    help="draw this many episodes (the lowest ids) live in Meshcat; watch them with asl-watch")
+    ap.add_argument("--record-replay", action="store_true",
+                    help="save each visualized episode as <episode>/replay.html")
     args = ap.parse_args(argv)
 
     from .server import server_info
@@ -216,7 +241,8 @@ def main(argv: list[str] | None = None) -> int:
     ids = _episode_ids(args.episodes)
     jobs = [{"episode_id": ep, "out": str(out), "task_root": args.task_root, "task": args.task,
              "graph": args.graph, "instruction": args.instruction, "capture": args.capture_state,
-             "keep_tape": args.keep_tape, "server_record": args.server_record, "worker": i % max(1, args.workers)}
+             "keep_tape": args.keep_tape, "server_record": args.server_record, "worker": i % max(1, args.workers),
+             "visualize": i < args.visualize, "record_replay": args.record_replay}
             for i, ep in enumerate(ids)]
     rows: list[dict[str, Any]] = []
     workers = max(1, min(args.workers, len(jobs)))

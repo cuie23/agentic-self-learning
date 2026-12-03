@@ -24,4 +24,4 @@ skills: {path: ../../skill_library, mode: full}
 agent: {kind: claude_code, model: claude-opus-5-5, max_turns: 80, diagnosis: true}
 feedback: {form: [state, relations], spatial: parts, granularity: semantic}
 loop: {iterations: 6, eval_every: 2, perfect_streak: 2, max_usd: 25.0, fix_rounds: 2}
-execution: {backend: drake, workers: 4, timeout_s: 5400}
+execution: {backend: drake, workers: 4, timeout_s: 5400, visualize: 6}   # watch with asl-watch

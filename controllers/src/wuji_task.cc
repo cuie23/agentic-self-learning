@@ -61,6 +61,10 @@ wj::Settings MakeSettings() {
 
 class WujiTask final : public TaskBase {
  public:
+  std::pair<Eigen::Vector3d, Eigen::Vector3d> CameraView() const override {
+    return {Eigen::Vector3d(0.10, 0.24, 0.15), Eigen::Vector3d(0.0, 0.10, 0.04)};
+  }
+
   WujiTask() : settings_(MakeSettings()) {
     object_names_ = {"cube"};
     BuildPlanningModel();
@@ -99,7 +103,7 @@ class WujiTask final : public TaskBase {
   }
 
   json Reset(const json& args) override {
-    sim_ = std::make_unique<SimCore>(settings_.sim.dt);
+    sim_ = NewSim(settings_.sim.dt);
     auto& plant = *sim_->plant;
     hand_ = wj::AddHand(sim_->plant, sim_->scene_graph, settings_.hand, "", false);
     cube_ = drake::multibody::Parser(sim_->plant).AddModels(settings_.sim.object_models.at(0)).at(0);
@@ -130,6 +134,7 @@ class WujiTask final : public TaskBase {
     command_ = VectorXd::Zero(20);
     message_ = WaypointMessage(json::array({{{"t", 0.0}, {"joints", ToJson(q_hand)}}}));
     Record(command_, true);
+    StartViz(args);
     return GetState(json::object());
   }
 

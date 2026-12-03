@@ -30,6 +30,11 @@ SimCore::SimCore(double dt) {
 void SimCore::Finish(drake::multibody::ModelInstanceIndex actor) {
   plant->Finalize();
   builder.ExportInput(plant->get_actuation_input_port(actor), "actuation");
+  if (meshcat) {
+    drake::geometry::MeshcatVisualizerParams params;
+    params.publish_period = 1.0 / 30;
+    visualizer = &drake::geometry::MeshcatVisualizer<double>::AddToBuilder(&builder, *scene_graph, meshcat, params);
+  }
   diagram = builder.Build();
   simulator = std::make_unique<drake::systems::Simulator<double>>(*diagram);
   simulator->set_publish_every_time_step(false);

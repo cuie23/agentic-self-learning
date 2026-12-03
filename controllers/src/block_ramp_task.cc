@@ -187,6 +187,10 @@ std::unique_ptr<FrankaOsc> BuildOsc(const std::string& params_path) {
 
 class BlockRampTask final : public TaskBase {
  public:
+  std::pair<Eigen::Vector3d, Eigen::Vector3d> CameraView() const override {
+    return {Eigen::Vector3d(1.15, 0.55, 0.55), Eigen::Vector3d(0.48, 0.0, 0.05)};
+  }
+
   BlockRampTask() : sim_params_(drake::yaml::LoadYamlFile<FrankaSimParams>(dairlib::FindResourceOrThrow(kSimParams))) {
     object_names_ = {"cube"};
     BuildPlanningModel();
@@ -218,7 +222,7 @@ class BlockRampTask final : public TaskBase {
   }
 
   json Reset(const json& args) override {
-    sim_ = std::make_unique<SimCore>();
+    sim_ = NewSim(kSimDt);
     auto& plant = *sim_->plant;
     franka_ = dairlib::AddFrankaToPlant(sim_->plant, sim_->scene_graph, true, true, false);
     dairlib::AddBlockRampToFrankaPlant(sim_->plant, sim_->scene_graph);
@@ -247,6 +251,7 @@ class BlockRampTask final : public TaskBase {
     command_ = VectorXd::Zero(7);
     Hold();
     Record(command_, true);
+    StartViz(args);
     return GetState(json::object());
   }
 
@@ -279,8 +284,9 @@ class BlockRampTask final : public TaskBase {
 
   json OscTrack(const json& args) override {
     RequireSim();
-    if (args.contains("params")) EnsureOsc(args["params"].get<std::string>());
-    if (!osc_) throw std::invalid_argument("osc.track needs params (the OSC parameter file) on first use");
+    // Without params: the file in use, or (first) the reference's osc_params.yaml.
+    EnsureOsc(args.contains("params") ? args["params"].get<std::string>()
+                                      : (osc_ ? osc_->params_path : DefaultOscParams()));
     if (args.contains("plan_id")) {
       message_ = FindPlan(args["plan_id"].get<std::string>());
     } else if (args.contains("waypoints")) {

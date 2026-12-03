@@ -56,6 +56,13 @@ class TaskBase : public Task {
     RequireSim();
     const std::string dir = args.at("dir").get<std::string>();
     std::filesystem::create_directories(dir);
+    if (recording_ && sim_->visualizer && args.contains("replay")) {
+      // The episode as a standalone page: the scene and its animation, scrubbable.
+      sim_->visualizer->StopRecording();
+      sim_->visualizer->PublishRecording();
+      std::ofstream(args["replay"].get<std::string>()) << meshcat_->StaticHtml();
+      recording_ = false;
+    }
     WriteNpy(dir + "/t.npy", tape_.t);
     WriteNpy(dir + "/q.npy", tape_.q);
     WriteNpy(dir + "/v.npy", tape_.v);
@@ -71,6 +78,53 @@ class TaskBase : public Task {
   }
 
  protected:
+  /// A simulation core for a new episode, drawn to the Meshcat when there is one.
+  std::unique_ptr<SimCore> NewSim(double dt) {
+    auto sim = std::make_unique<SimCore>(dt);
+    sim->meshcat = meshcat_;
+    return sim;
+  }
+
+  /// After reset: the goal markers ({"goal_markers": [{name, pose, size}]}), and, with
+  /// "record_replay", a recording of the episode for tape.dump's replay page.
+  /// Where the viewer's camera starts: [camera position, target], world frame.
+  virtual std::pair<Eigen::Vector3d, Eigen::Vector3d> CameraView() const {
+    return {Eigen::Vector3d(1.0, 0.0, 0.6), Eigen::Vector3d(0.4, 0.0, 0.0)};
+  }
+
+  void StartViz(const json& args) {
+    if (!meshcat_ || !sim_->visualizer) return;
+    if (!camera_set_) {
+      const auto [eye, target] = CameraView();
+      meshcat_->SetCameraPose(eye, target);
+      camera_set_ = true;
+    }
+    meshcat_->Delete("goal");
+    for (const auto& m : args.value("goal_markers", json::array())) {
+      const std::string path = "goal/" + m.at("name").get<std::string>();
+      const Eigen::VectorXd q = PoseFromJson(m.at("pose"), "goal marker");
+      const Eigen::Vector3d size = m.contains("size") ? Vec3FromJson(m["size"], "size") : Eigen::Vector3d(0.04, 0.04, 0.04);
+      const drake::math::RigidTransformd X(Eigen::Quaterniond(q[0], q[1], q[2], q[3]), q.tail<3>());
+      meshcat_->SetObject(path + "/box", drake::geometry::Box(size), drake::geometry::Rgba(0.1, 0.8, 0.2, 0.3));
+      const double len = 0.75 * size.maxCoeff(), w = 0.04 * len;
+      const std::array<drake::geometry::Rgba, 3> colors{drake::geometry::Rgba(1, 0, 0, 0.8),
+                                                         drake::geometry::Rgba(0, 1, 0, 0.8),
+                                                         drake::geometry::Rgba(0, 0, 1, 0.8)};
+      for (int axis = 0; axis < 3; ++axis) {
+        Eigen::Vector3d dims = Eigen::Vector3d::Constant(w);
+        dims[axis] = len;
+        Eigen::Vector3d offset = Eigen::Vector3d::Zero();
+        offset[axis] = len / 2;
+        const std::string a = path + "/axis_" + "xyz"[axis];
+        meshcat_->SetObject(a, drake::geometry::Box(dims), colors[axis]);
+        meshcat_->SetTransform(a, drake::math::RigidTransformd(offset));
+      }
+      meshcat_->SetTransform(path, X);
+    }
+    recording_ = args.value("record_replay", false);
+    if (recording_) sim_->visualizer->StartRecording();
+  }
+
   void RequireSim() const {
     if (!sim_) throw std::runtime_error("call reset first");
   }
@@ -237,6 +291,8 @@ class TaskBase : public Task {
   std::map<std::string, dairlib::lcmt_timestamped_saved_traj> plans_;
   std::vector<Eigen::VectorXd> last_inputs_;
   int lcs_counter_ = 0, plan_counter_ = 0;
+  bool recording_ = false;
+  bool camera_set_ = false;
 };
 
 }  // namespace asl
