@@ -19,7 +19,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .config import Config
+from .config import CREDENTIAL_VARIABLES, Config
 
 __all__ = ["Batch", "build_command", "episode_ids", "read_batch", "run_batch"]
 
@@ -155,7 +155,8 @@ def run_batch(
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     shutil.rmtree(out_dir / name, ignore_errors=True)
-    env = dict(os.environ)
+    # A batch runs the policy's code: it gets no API key or endpoint, whatever this process holds.
+    env = {k: v for k, v in os.environ.items() if k not in CREDENTIAL_VARIABLES}
     if cfg.execution.backend == "drake":
         rss = str(Path(__file__).resolve().parent.parent)  # this repository: the runner is asl.drake.bench
     else:

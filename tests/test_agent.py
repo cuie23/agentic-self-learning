@@ -2,6 +2,7 @@
 import json
 import stat
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -71,8 +72,8 @@ def test_thinking_budget_and_env_reach_the_session(tmp_path, monkeypatch):
         ROOT / "examples" / "cube_in_tray" / "config.yaml",
         [
             f"agent.claude_binary={fake}", f"workspace_root={tmp_path / 'ws'}", f"out_root={tmp_path / 'out'}",
-            "agent.thinking_tokens=4000", "agent.env.ANTHROPIC_BASE_URL=https://example.invalid",
-            "agent.env.MY_TOKEN=$SECRET_FOR_TEST",
+            "agent.thinking_tokens=4000", "agent.auth=api_key", "agent.env.ANTHROPIC_BASE_URL=https://example.invalid",
+            "agent.env.ANTHROPIC_AUTH_TOKEN=$SECRET_FOR_TEST", "agent.env.MY_TOKEN=$SECRET_FOR_TEST",
         ],
     )
     run_dir = tmp_path / "out" / "run"
@@ -200,3 +201,73 @@ def test_each_calls_token_counts_are_kept(tmp_path):
     agent.prepare(None, "write it", None)
     result = agent.call(tmp_path / "a0")
     assert result.tokens == {"input": 10, "cache_creation_input": 200, "cache_read_input": 3000, "output": 40}
+
+
+# ------------------------------------------------------------------ which account the session bills
+def _env_probe(tmp_path, monkeypatch, overrides):
+    fake = tmp_path / "claude"
+    fake.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, pathlib\n"
+        "keys = ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_USE_BEDROCK')\n"
+        "pathlib.Path('env.json').write_text(json.dumps({k: os.environ.get(k) for k in keys}))\n"
+        "print(json.dumps({'result': 'ok', 'total_cost_usd': 0.1, 'num_turns': 1, 'session_id': 's'}))\n"
+    )
+    fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+    cfg = load_config(ROOT / "examples" / "cube_in_tray" / "config.yaml",
+                      [f"agent.claude_binary={fake}", f"workspace_root={tmp_path / 'ws'}",
+                       f"out_root={tmp_path / 'out'}", *overrides])
+    run_dir = tmp_path / "out" / "run"
+    run_dir.mkdir(parents=True)
+    agent = Agent(cfg, run_dir)
+    agent.prepare(None, "write it", None)
+    agent.call(tmp_path / "a0")
+    return agent, json.loads((agent.workspace / "env.json").read_text())
+
+
+def test_by_default_the_session_uses_the_cli_login_and_never_the_key_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "from-the-shell")
+    monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
+    key_file = tmp_path / "keys.env"
+    key_file.write_text("ANTHROPIC_API_KEY=from-the-file\n")
+    agent, seen = _env_probe(tmp_path, monkeypatch, [f"agent.api_key_file={key_file}"])
+    assert agent.cfg.agent.auth == "subscription"
+    assert seen == {"ANTHROPIC_API_KEY": None, "ANTHROPIC_AUTH_TOKEN": None, "ANTHROPIC_BASE_URL": None,
+                    "CLAUDE_CODE_USE_BEDROCK": None}
+    # The key file is off limits to the agent's file tools.
+    deny = json.loads((agent.workspace / ".claude" / "settings.json").read_text())["permissions"]["deny"]
+    assert f"Read(//{str(key_file.resolve()).lstrip('/')})" in deny
+
+
+def test_api_key_auth_reads_only_the_key_from_the_file(tmp_path, monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    key_file = tmp_path / "keys.env"
+    key_file.write_text("# a comment\nOTHER_SECRET=nope\nexport ANTHROPIC_API_KEY='sk-test'\n")
+    _, seen = _env_probe(tmp_path, monkeypatch, ["agent.auth=api_key", f"agent.api_key_file={key_file}"])
+    assert seen["ANTHROPIC_API_KEY"] == "sk-test"
+    from asl.agent import read_api_key
+
+    assert read_api_key(key_file) == {"ANTHROPIC_API_KEY": "sk-test"}
+
+
+def test_a_subscription_config_may_not_name_a_key():
+    with pytest.raises(ValueError, match="api_key"):
+        load_config(ROOT / "examples" / "cube_in_tray" / "config.yaml", ["agent.env.ANTHROPIC_API_KEY=$K"])
+
+
+def test_batches_never_see_an_api_key(tmp_path, monkeypatch):
+    import asl.runner as runner
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "from-the-shell")
+    seen = {}
+
+    def fake_run(cmd, cwd, env, **kwargs):
+        seen.update(env)
+        out = Path(cmd[cmd.index("--out") + 1]) / cmd[cmd.index("--name") + 1]
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "episode_results.jsonl").write_text(json.dumps({"episode_id": 0, "success": False}) + "\n")
+
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    cfg = load_config(ROOT / "examples" / "jack" / "config.yaml")
+    runner.run_batch(cfg, tmp_path, "0", tmp_path / "out", "train")
+    assert "ANTHROPIC_API_KEY" not in seen and "PYTHONPATH" in seen

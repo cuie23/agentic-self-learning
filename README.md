@@ -109,11 +109,20 @@ stills to show.
 `agent.kind` is `claude_code` (the default, Claude Opus 5.5) or `codex`. Both
 work in the same workspace and resume one session for the whole run.
 `agent.thinking_tokens` sets Claude Code's thinking budget and
-`agent.reasoning_effort` Codex's. `agent.env` passes environment to the session,
-for example an Anthropic-compatible endpoint:
+`agent.reasoning_effort` Codex's.
+
+Claude Code runs on the CLI's own login by default (`agent.auth: subscription`,
+your Claude plan's usage limits): the session starts with every API-key and
+endpoint variable removed, and no key file is read. To bill an API key
+instead, put it in `.env` (see `.env.example`) and set `agent.auth: api_key`;
+the key then reaches the agent's session and nothing else. Simulation
+batches never get a key, and the agent's file tools are denied `.env` in
+every mode. With `api_key`, `agent.env` can also point the session at an
+Anthropic-compatible endpoint:
 
 ```yaml
 agent:
+  auth: api_key
   model: <the endpoint's model id>
   env:
     ANTHROPIC_BASE_URL: https://your-endpoint.example

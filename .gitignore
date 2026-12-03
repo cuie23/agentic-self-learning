@@ -5,3 +5,6 @@ __pycache__/
 .ruff_cache/
 outputs/
 *.egg-info/
+.env
+.env.*
+!.env.example

@@ -233,6 +233,7 @@ class Loop:
         (self.run_dir / "config.yaml").write_text(yaml.safe_dump(json.loads(cfg.model_dump_json()), sort_keys=False))
         self.log(
             "start", run_dir=str(self.run_dir), task=cfg.task, agent=cfg.agent.kind, model=cfg.agent.model,
+            auth=cfg.agent.auth if cfg.agent.kind == "claude_code" else "codex login",
             feedback=f"{'+'.join(cfg.feedback.form) or 'outcome'}/{cfg.feedback.spatial}/{cfg.feedback.granularity}",
             **({"robosimstudio": _revision(cfg.rss())} if cfg.execution.backend == "robosimstudio"
                else {"controllers": _controllers_revision(cfg)}),

@@ -30,6 +30,18 @@ __all__ = [
 
 DEFAULT_CLAUDE_MODEL = "claude-opus-5-5"
 
+CREDENTIAL_VARIABLES = (
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+)
+"""Environment that would send Claude Code anywhere but the CLI's own login: removed from every
+subscription session and from every simulation batch."""
+KEY_VARIABLES = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
+"""What ``auth: api_key`` reads from the key file, and nothing else in it."""
+
 
 class AgentConfig(BaseModel):
     """The coding agent: one headless session, resumed across iterations."""
@@ -44,9 +56,18 @@ class AgentConfig(BaseModel):
     """``claude_code`` only: ``MAX_THINKING_TOKENS`` for the session; 0 leaves the CLI's default."""
     reasoning_effort: str = ""
     """``codex`` only: ``model_reasoning_effort`` (``low``, ``medium``, ``high``, ``xhigh``); empty leaves the CLI's."""
+    auth: Literal["subscription", "api_key"] = "subscription"
+    """``claude_code`` only. ``subscription`` (the default): the CLI's own login (a Claude plan's usage
+    limits); the session starts with every API-key and endpoint variable removed, the key file is never
+    read, and ``env`` may not set them. ``api_key``: bill an API key, loaded from ``api_key_file`` (or
+    given in ``env``) for the session only. Simulation batches never see either."""
+    api_key_file: Path | None = None
+    """``auth: api_key`` only: a dotenv file holding ``ANTHROPIC_API_KEY`` (or ``ANTHROPIC_AUTH_TOKEN``);
+    defaults to ``.env`` at the repository root. Off limits to the agent's file tools in every mode."""
     env: dict[str, str] = Field(default_factory=dict)
     """Extra environment for the session, ``$VAR`` expanded when it starts and recorded unexpanded.
-    For example an Anthropic-compatible endpoint: ``ANTHROPIC_BASE_URL`` and ``ANTHROPIC_AUTH_TOKEN: $MY_KEY``."""
+    With ``auth: api_key``, for example an Anthropic-compatible endpoint: ``ANTHROPIC_BASE_URL`` and
+    ``ANTHROPIC_AUTH_TOKEN: $MY_KEY``."""
     claude_binary: str = "claude"
     """Found on PATH, else in ~/.local/bin (where the Claude Code installer puts it)."""
     codex_binary: str = "codex"
@@ -59,6 +80,17 @@ class AgentConfig(BaseModel):
     diagnosis: bool = False
     """End each round's summary with ``Diagnosis:`` (what the agent thinks went wrong and must change)
     and ``Change:`` (what it changed), for the training log (``asl-log``)."""
+
+    @model_validator(mode="after")
+    def _subscription_sets_no_key(self) -> AgentConfig:
+        if self.auth == "subscription":
+            named = sorted(set(self.env) & set(CREDENTIAL_VARIABLES))
+            if named:
+                raise ValueError(
+                    f"agent.env sets {named}, which would bypass the CLI's subscription login; "
+                    "set agent.auth: api_key to use an API key or another endpoint"
+                )
+        return self
 
     @model_validator(mode="after")
     def _default_model(self) -> AgentConfig:
@@ -174,6 +206,14 @@ class WorkspaceFile(BaseModel):
         return self.as_ or Path(self.path).name
 
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def api_key_file(agent: AgentConfig) -> Path:
+    """The key file: ``agent.api_key_file``, else the repository's ``.env``."""
+    return Path(agent.api_key_file) if agent.api_key_file else REPO_ROOT / ".env"
+
+
 class Config(BaseModel):
     name: str
     task: str
@@ -259,6 +299,7 @@ def _yaml(text: str) -> object:
 
 PATH_FIELDS = (
     ("task_root",), ("tools",), ("rss_repo",), ("out_root",), ("workspace_root",), ("skills", "path"),
+    ("agent", "api_key_file"),
     ("execution", "server_record"),
 )
 

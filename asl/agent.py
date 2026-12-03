@@ -33,7 +33,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from .config import Config
+from .config import CREDENTIAL_VARIABLES, KEY_VARIABLES, Config, api_key_file
 from .skills import stage_skills
 
 __all__ = ["Agent", "AgentError", "AgentResult", "make_agent", "tools_markdown"]
@@ -104,11 +104,40 @@ def digest(directory: Path) -> str:
 
 
 def session_env(cfg: Config) -> dict[str, str]:
-    """The environment a session starts in: this process's, plus ``agent.env`` with ``$VAR`` expanded."""
-    env = dict(os.environ)
+    """The environment a session starts in: this process's, plus ``agent.env`` with ``$VAR`` expanded.
+
+    Under ``agent.auth: subscription`` (the default) every credential and endpoint variable is
+    removed, so the CLI can only use its own login; the key file is not read. Under ``api_key`` the
+    key comes from ``agent.env`` or, failing that, the key file, and only into this environment.
+    """
+    env = {k: v for k, v in os.environ.items() if k not in CREDENTIAL_VARIABLES}
     for key, value in (cfg.agent.env or {}).items():
         env[str(key)] = os.path.expandvars(str(value))
+    if cfg.agent.kind == "claude_code" and cfg.agent.auth == "api_key":
+        if not any(env.get(k) for k in KEY_VARIABLES):
+            env.update(read_api_key(api_key_file(cfg.agent)))
     return env
+
+
+def read_api_key(path: Path) -> dict[str, str]:
+    """``ANTHROPIC_API_KEY`` / ``ANTHROPIC_AUTH_TOKEN`` from a dotenv file; nothing else in it is read."""
+    if not Path(path).is_file():
+        raise AgentError(f"agent.auth is api_key but there is no key file at {path}")
+    found: dict[str, str] = {}
+    for line in Path(path).read_text().splitlines():
+        line = line.strip()
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        key, sep, value = line.partition("=")
+        if sep and key.strip() in KEY_VARIABLES:
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+                value = value[1:-1]
+            if value:
+                found[key.strip()] = value
+    if not found:
+        raise AgentError(f"agent.auth is api_key but {path} sets neither {' nor '.join(KEY_VARIABLES)}")
+    return found
 
 
 class AgentError(RuntimeError):
@@ -151,6 +180,7 @@ class Agent:
     def off_limits(self) -> list[Path]:
         """Paths the session may not read."""
         paths = [self.run_dir, Path(self.cfg.task_root), Path(self.cfg.out_root), *self.cfg.off_limits]
+        paths.append(api_key_file(self.cfg.agent))  # the API key, in every mode
         if self.cfg.skills.mode == "listed" and self.cfg.skills.path is not None:
             paths.append(Path(self.cfg.skills.path))
         if self.cfg.execution.backend == "drake":

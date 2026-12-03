@@ -63,15 +63,31 @@ file the session writes runs when the check does.
 `agent.thinking_tokens` sets `MAX_THINKING_TOKENS`. The cost of each call is
 the difference between the session's cumulative totals before and after it.
 
+### Which account a session bills
+
+| `agent.auth` | The session uses | Notes |
+|---|---|---|
+| `subscription` (default) | The CLI's own login (`claude login`): a Claude plan's usage limits | `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_USE_BEDROCK` and `CLAUDE_CODE_USE_VERTEX` are removed from the session's environment, even when your shell sets them; `agent.env` may not set them; the key file is never read. |
+| `api_key` | An API key: from `agent.env`, else `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` in the key file | The key file is `agent.api_key_file`, by default `.env` at the repository root (gitignored; `.env.example` shows the format). Only those two variables are read from it, and only into the session's environment. |
+
+In both modes the key file is off limits to the agent's file tools, and the
+simulation batches, which run the policy's code, start with all of those
+variables removed. The cost Claude Code reports is computed at API prices
+whatever the account, and `loop.max_usd` stops on it; on a subscription it
+is a usage budget, not a charge. A CLI `apiKeyHelper` in your own Claude Code
+settings would still apply; the loop does not override those.
+
 ### Other models through an Anthropic-compatible endpoint
 
 Claude Code can talk to any endpoint that speaks the Anthropic Messages API.
-Set it per run in `agent.env`; values are expanded from your environment when
-the session starts and are never written into the run directory:
+Set it per run in `agent.env`, with `agent.auth: api_key`; values are
+expanded from your environment when the session starts and are never
+written into the run directory:
 
 ```yaml
 agent:
   kind: claude_code
+  auth: api_key
   model: <the endpoint's model id>
   env:
     ANTHROPIC_BASE_URL: https://your-endpoint.example
