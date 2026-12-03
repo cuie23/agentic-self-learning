@@ -1,0 +1,9 @@
+# The base pipeline on wuji: the same task, brief, tools (C3 and LCSFactory
+# included) and Drake simulation and evaluation as ../config.yaml, without the
+# contact-implicit-control skill. Its runs go to outputs/wuji_no_skill/, beside
+# the skill runs, for comparison. From the repository root:
+#   uv run asl-run --config examples/wuji/configs/no_skill.yaml
+base: ../config.yaml
+name: wuji_no_skill
+skills:
+  mode: none

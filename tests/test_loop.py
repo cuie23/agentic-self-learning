@@ -109,3 +109,94 @@ def test_an_agent_error_stops_the_run_and_delivers_what_was_scored(tmp_path, bat
     assert (run / "policy" / "workflow.json").is_file()
     assert json.loads((run / "report.json").read_text())["stopped"] == "agent_error"
     assert not (run / "_workspace").exists()
+
+
+# ------------------------------------------------------------------ stopping and resuming
+def test_ctrl_c_then_the_same_run_resumes_at_the_iteration_it_lost(tmp_path, batch_dir, monkeypatch):
+    class InterruptedAgent(FakeAgent):
+        def call(self, out_dir):
+            if self.calls == 1:  # the second round, k=1, is cut off mid-edit
+                raise KeyboardInterrupt
+            return super().call(out_dir)
+
+    cfg = _wire(tmp_path, batch_dir, monkeypatch, InterruptedAgent)
+    run = tmp_path / "out" / cfg.name / "20260101_000000"
+    report = loop_module.Loop(cfg, run_dir=run).run()
+    assert report["stopped"] == "interrupted" and report["train_curve"] == [[0, 0, 1]]
+    assert loop_module.find_resumable(cfg) == run
+
+    agent = {}
+
+    def make_agent(cfg, run_dir):
+        agent["it"] = FakeAgent(cfg, run_dir)
+        return agent["it"]
+
+    monkeypatch.setattr(loop_module, "make_agent", make_agent)
+    resumed = loop_module.Loop(cfg, run_dir=run, resume=True)
+    report = resumed.run()
+    assert report["stopped"] == "iterations" and report["train_curve"] == [[0, 0, 1], [1, 0, 1], [2, 0, 1]]
+    # The resumed agent started from k=0's policy and feedback, not from scratch.
+    assert agent["it"].seen[0] == (run / "iterations" / "k000" / "FEEDBACK.md").read_text()
+    events = [json.loads(line)["event"] for line in (run / "ledger.jsonl").read_text().splitlines()]
+    assert events.count("start") == 1 and events.count("resume") == 1
+    assert loop_module.find_resumable(cfg) is None  # finished: the next run is a new one
+
+
+def test_a_usage_limit_stops_the_run_so_it_can_resume(tmp_path, batch_dir, monkeypatch):
+    from asl.agent import UsageLimitError
+
+    class LimitedAgent(FakeAgent):
+        def call(self, out_dir):
+            if self.calls == 2:
+                raise UsageLimitError("the Claude CLI hit a usage limit: limit reached")
+            return super().call(out_dir)
+
+    cfg = _wire(tmp_path, batch_dir, monkeypatch, LimitedAgent)
+    run = tmp_path / "out" / cfg.name / "20260101_000000"
+    report = loop_module.Loop(cfg, run_dir=run).run()
+    assert report["stopped"] == "usage_limit" and len(report["train_curve"]) == 2
+    assert (run / "policy" / "workflow.json").is_file()
+    assert loop_module.find_resumable(cfg) == run
+
+
+def test_which_runs_resume(tmp_path, batch_dir, monkeypatch):
+    cfg = _wire(tmp_path, batch_dir, monkeypatch, FakeAgent)
+    root = tmp_path / "out" / cfg.name
+    import yaml
+
+    def fake_run(stamp, stopped, config=cfg):
+        d = root / stamp
+        d.mkdir(parents=True)
+        (d / "config.yaml").write_text(yaml.safe_dump(json.loads(config.model_dump_json())))
+        if stopped is not None:
+            (d / "report.json").write_text(json.dumps({"stopped": stopped}))
+        return d
+
+    first = fake_run("20260101_000000", "interrupted")
+    assert loop_module.find_resumable(cfg) == first
+    # More iterations or other workers is the same experiment; another instruction is not.
+    more = cfg.model_copy(deep=True)
+    more.loop.iterations = 9
+    more.execution.workers = 2
+    assert loop_module.find_resumable(more) == first
+    other = cfg.model_copy(deep=True)
+    other.instruction = "something else"
+    assert loop_module.find_resumable(other) is None
+    # A newer finished run of the same experiment means nothing to resume.
+    fake_run("20260102_000000", "iterations")
+    assert loop_module.find_resumable(cfg) is None
+    # A run killed before it wrote any report resumes.
+    killed = fake_run("20260103_000000", None)
+    assert loop_module.find_resumable(cfg) == killed
+
+
+def test_a_run_in_progress_cannot_be_opened_twice(tmp_path, batch_dir, monkeypatch):
+    import pytest
+
+    cfg = _wire(tmp_path, batch_dir, monkeypatch, FakeAgent)
+    run = tmp_path / "out" / cfg.name / "20260101_000000"
+    first = loop_module.Loop(cfg, run_dir=run)
+    with pytest.raises(loop_module.RunInUse):
+        loop_module.Loop(cfg, run_dir=run, resume=True)
+    first._lock.close()
+    loop_module.Loop(cfg, run_dir=run, resume=True)  # free once the first lets go

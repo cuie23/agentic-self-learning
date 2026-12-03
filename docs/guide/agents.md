@@ -77,6 +77,16 @@ whatever the account, and `loop.max_usd` stops on it; on a subscription it
 is a usage budget, not a charge. A CLI `apiKeyHelper` in your own Claude Code
 settings would still apply; the loop does not override those.
 
+### When the CLI stops answering
+
+A call the CLI reports as an error ends the run instead of counting as a
+turn: a usage-limit refusal stops it as `usage_limit`, which the same
+command resumes once the limit has reset; any other error stops it as
+`agent_error`. A call that only ran out of turns (`agent.max_turns`) is an
+ordinary turn: the agent may have edited the policy. If the run itself is
+killed, the CLI call (and every batch process) is stopped with it on Linux, so
+nothing keeps using the account.
+
 ### Other models through an Anthropic-compatible endpoint
 
 Claude Code can talk to any endpoint that speaks the Anthropic Messages API.

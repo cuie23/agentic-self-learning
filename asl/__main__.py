@@ -16,15 +16,39 @@ from .config import load_config
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="asl-run", description="Run the self-learning loop on one task.")
+    parser = argparse.ArgumentParser(
+        prog="asl-run",
+        description="Run the self-learning loop on one task. Rerunning the same experiment after Ctrl+C, "
+        "a crash or the agent's usage limit resumes its latest run from the last finished iteration.",
+    )
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="override a config value")
-    parser.add_argument("--run-dir", type=Path, default=None)
+    parser.add_argument("--run-dir", type=Path, default=None, help="this run directory (resumed if it holds a run)")
+    parser.add_argument("--fresh", action="store_true", help="start a new run even if an unfinished one exists")
     args = parser.parse_args(argv)
-    from .loop import Loop
+    from .loop import Loop, RunInUse, find_resumable
 
-    report = Loop(load_config(args.config, args.set), run_dir=args.run_dir).run()
+    cfg = load_config(args.config, args.set)
+    run_dir = args.run_dir
+    if run_dir is not None:
+        resume = (Path(run_dir) / "config.yaml").is_file()
+    else:
+        run_dir = None if args.fresh else find_resumable(cfg)
+        resume = run_dir is not None
+    if resume:
+        print(f"[asl] resuming {run_dir} (start a new run instead with --fresh)", flush=True)
+    try:
+        loop = Loop(cfg, run_dir=run_dir, resume=resume)
+    except RunInUse as exc:
+        print(f"[asl] {exc}: it is still going. Wait for it, stop it (Ctrl+C) and rerun to resume, "
+              "or start a separate run with --fresh.", file=sys.stderr)
+        return 1
+    report = loop.run()
     print(json.dumps({k: report[k] for k in ("train_curve", "eval_curve", "best_by_train", "agent_usd", "stopped")}))
+    if report["stopped"] in ("interrupted", "usage_limit"):
+        why = "interrupted" if report["stopped"] == "interrupted" else "stopped at the agent's usage limit"
+        print(f"[asl] {why}; run the same command again to resume from the last finished iteration", flush=True)
+        return 130 if report["stopped"] == "interrupted" else 3
     return 0
 
 

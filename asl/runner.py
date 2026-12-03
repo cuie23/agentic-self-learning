@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .config import CREDENTIAL_VARIABLES, Config
+from .lifetime import die_with_parent
 
 __all__ = ["Batch", "build_command", "episode_ids", "read_batch", "run_batch"]
 
@@ -177,6 +178,7 @@ def run_batch(
                 cmd,
                 cwd=rss,
                 env=env,
+                preexec_fn=die_with_parent,
                 stdout=handle,
                 stderr=subprocess.STDOUT,
                 timeout=cfg.execution.timeout_s,

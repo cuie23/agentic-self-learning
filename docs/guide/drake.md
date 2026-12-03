@@ -20,6 +20,19 @@ A config selects the backend with `execution.backend: drake`; the loop,
 the feedback conditions and the reports are the same as for any task. Video
 is not recorded, so the `visual` feedback form is refused.
 
+## With and without the skill
+
+Each example has a second config, `configs/no_skill.yaml`: the base pipeline,
+the same task, brief, tools (C3 and LCSFactory included), Drake simulation,
+episodes and evaluator, with no skill library offered. Its runs go to
+`outputs/<task>_no_skill/`, and `report.json` records `"skills"` either way,
+so the two conditions compare directly.
+
+```bash
+uv run asl-run --config examples/block_ramp/config.yaml              # with the contact-implicit-control skill
+uv run asl-run --config examples/block_ramp/configs/no_skill.yaml    # without it
+```
+
 ## Watching episodes
 
 With `execution.visualize: N` (the examples use 6) the first N episodes of

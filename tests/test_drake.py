@@ -295,3 +295,22 @@ def test_visualize_reaches_the_drake_runner(tmp_path):
     cfg = load_config(EXAMPLES / "jack" / "config.yaml", ["execution.record_replay=true"])
     cmd = build_command(cfg, tmp_path, "0:6", tmp_path / "out", "train")
     assert cmd[cmd.index("--visualize") + 1] == "6" and "--record-replay" in cmd
+
+
+@pytest.mark.parametrize("task", ["block_ramp", "jack", "wuji"])
+def test_the_no_skill_variant_differs_only_in_the_skill(task, tmp_path):
+    from asl.agent import Agent
+
+    full = load_config(EXAMPLES / task / "config.yaml")
+    base = load_config(EXAMPLES / task / "configs" / "no_skill.yaml", [f"workspace_root={tmp_path}"])
+    assert full.skills.mode == "full" and base.skills.mode == "none"
+    assert base.name == f"{task}_no_skill"
+    same = ("task", "task_root", "instruction", "tools", "train_episodes", "eval_episodes", "workspace_files",
+            "forbidden_imports", "agent", "feedback", "loop")
+    assert all(getattr(base, k) == getattr(full, k) for k in same)
+    assert base.execution.model_dump(exclude={"server_record"}) == full.execution.model_dump(exclude={"server_record"})
+    run = tmp_path / "run"
+    run.mkdir()
+    agent = Agent(base, run)
+    agent.prepare(None, "brief", None)
+    assert not (agent.workspace / "SKILLS.md").exists() and not (agent.workspace / "skills").exists()

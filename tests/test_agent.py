@@ -271,3 +271,35 @@ def test_batches_never_see_an_api_key(tmp_path, monkeypatch):
     cfg = load_config(ROOT / "examples" / "jack" / "config.yaml")
     runner.run_batch(cfg, tmp_path, "0", tmp_path / "out", "train")
     assert "ANTHROPIC_API_KEY" not in seen and "PYTHONPATH" in seen
+
+
+@pytest.mark.parametrize("doc, exit_code, error", [
+    ({"is_error": True, "result": "Claude AI usage limit reached|1767225600"}, 1, "UsageLimitError"),
+    ({"is_error": True, "result": "You've hit your limit · resets 3pm"}, 0, "UsageLimitError"),
+    ({"is_error": True, "result": "API Error: 500 internal server error"}, 1, "AgentError"),
+    ({"is_error": True, "subtype": "error_max_turns", "result": ""}, 0, None),
+])
+def test_an_error_result_from_the_cli_is_not_a_turn(tmp_path, monkeypatch, doc, exit_code, error):
+    from asl.agent import UsageLimitError
+
+    fake = tmp_path / "claude"
+    fake.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        f"print(json.dumps({({**doc, 'session_id': 's', 'total_cost_usd': 0.0, 'num_turns': 1})!r}))\n"
+        f"sys.exit({exit_code})\n"
+    )
+    fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+    cfg = load_config(ROOT / "examples" / "cube_in_tray" / "config.yaml",
+                      [f"agent.claude_binary={fake}", f"workspace_root={tmp_path / 'ws'}", f"out_root={tmp_path / 'out'}"])
+    run_dir = tmp_path / "out" / "run"
+    run_dir.mkdir(parents=True)
+    agent = Agent(cfg, run_dir)
+    agent.prepare(None, "write it", None)
+    if error is None:
+        assert agent.call(tmp_path / "a0").turns == 1
+    else:
+        with pytest.raises(AgentError) as caught:
+            agent.call(tmp_path / "a0")
+        assert type(caught.value).__name__ == error
+        assert isinstance(caught.value, UsageLimitError) == (error == "UsageLimitError")

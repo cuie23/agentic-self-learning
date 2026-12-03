@@ -41,6 +41,14 @@ The run stops after a set number of iterations, after two perfect training
 batches in a row, or at a cost limit. It delivers the iterate with the best
 training score, and scores that iterate on the held-out episodes.
 
+A run that stops early resumes: after Ctrl+C, a crash, or the agent's CLI
+reaching its usage limit, run the same command again and it picks up its
+latest run of that experiment from the last finished iteration, with the
+same agent session (a cut-off iteration is redone). `--fresh` starts a new run
+instead. The same experiment means the same resolved config, less the loop's
+limits and how batches run, so raising `loop.iterations` still resumes. A run
+that is still going is never resumed twice: the command refuses.
+
 ## Quick start
 
 You need an NVIDIA GPU, [uv](https://docs.astral.sh/uv/), and the `claude` CLI
@@ -169,6 +177,7 @@ controllers/build.sh
 uv run asl-run --config examples/block_ramp/config.yaml
 uv run asl-log outputs/block_ramp/<timestamp>     # per iteration: metrics and the agent's diagnosis
 uv run asl-watch                                  # live episodes side by side at http://localhost:8800
+uv run asl-run --config examples/block_ramp/configs/no_skill.yaml   # the base pipeline, without the C3 skill
 ```
 
 See [docs/guide/drake.md](docs/guide/drake.md) and

@@ -18,6 +18,8 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from ..lifetime import die_with_parent
+
 __all__ = ["ControllerServer", "ServerError", "server_info"]
 
 REPO = Path(__file__).resolve().parents[2]
@@ -67,6 +69,7 @@ class ControllerServer:
             text=True,
             bufsize=1,
             env=env,
+            preexec_fn=die_with_parent,
         )
         self._next = 0
         hello = self._read()

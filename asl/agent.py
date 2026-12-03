@@ -25,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -34,9 +35,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .config import CREDENTIAL_VARIABLES, KEY_VARIABLES, Config, api_key_file
+from .lifetime import die_with_parent
 from .skills import stage_skills
 
-__all__ = ["Agent", "AgentError", "AgentResult", "make_agent", "tools_markdown"]
+__all__ = ["Agent", "AgentError", "AgentResult", "UsageLimitError", "make_agent", "tools_markdown"]
 
 PROMPTS = Path(__file__).resolve().parent / "prompts"
 
@@ -141,7 +143,19 @@ def read_api_key(path: Path) -> dict[str, str]:
 
 
 class AgentError(RuntimeError):
-    """A session call that timed out, or ended with no result to read."""
+    """A session call that timed out, ended with no result to read, or reported an error."""
+
+
+class UsageLimitError(AgentError):
+    """The CLI refused the call: the account's usage limit is reached. The run stops and can resume."""
+
+
+USAGE_LIMIT = re.compile(
+    r"usage limit|limit reached|hit your (usage )?limit|rate[ _-]?limit|out of (extra )?usage|quota|"
+    r"resets? (at|in) |try again (later|at|in)",
+    re.IGNORECASE,
+)
+"""How the CLI words a refusal for an exhausted plan (or a throttled key)."""
 
 
 def output_text(value: str | bytes | None) -> str:
@@ -348,6 +362,7 @@ class Agent:
         try:
             proc = subprocess.run(
                 cmd,
+                preexec_fn=die_with_parent,
                 cwd=str(self.workspace),
                 capture_output=True,
                 text=True,
@@ -372,6 +387,13 @@ class Agent:
         self.reported_usd = total
         self.session_id = str(doc.get("session_id") or self.session_id)
         self._save_state()
+        # A call the CLI marks as an error made no turn of the agent's: stop rather than run on.
+        # Running out of turns is not one; the agent may still have edited the policy.
+        if (doc.get("is_error") or proc.returncode != 0) and doc.get("subtype") != "error_max_turns":
+            message = " ".join(str(doc.get("result") or "").split()) or (proc.stderr or "").strip()[-500:]
+            if USAGE_LIMIT.search(message) or USAGE_LIMIT.search(proc.stderr or ""):
+                raise UsageLimitError(f"the Claude CLI hit a usage limit: {message[:300]}")
+            raise AgentError(f"claude reported an error: {message[:300]}; see {out_dir}")
         # ``usage`` is this call's; ``modelUsage`` is the session's running total, like the cost.
         usage = doc.get("usage") if isinstance(doc.get("usage"), dict) else None
         return AgentResult(

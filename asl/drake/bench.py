@@ -246,7 +246,10 @@ def main(argv: list[str] | None = None) -> int:
             for i, ep in enumerate(ids)]
     rows: list[dict[str, Any]] = []
     workers = max(1, min(args.workers, len(jobs)))
-    with ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("spawn")) as pool:
+    from ..lifetime import die_with_parent
+
+    with ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("spawn"),
+                             initializer=die_with_parent) as pool:
         futures = {pool.submit(run_episode, job): job for job in jobs}
         for future in as_completed(futures):
             job = futures[future]

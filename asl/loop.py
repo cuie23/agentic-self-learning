@@ -27,6 +27,7 @@ Run directory, ``<out_root>/<name>/<timestamp>/``:
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import time
 from pathlib import Path
@@ -34,14 +35,14 @@ from typing import Any
 
 import yaml
 
-from .agent import AgentError, AgentResult, make_agent
+from .agent import AgentError, AgentResult, UsageLimitError, make_agent
 from .check import check_workflow, edit_size, load_tools
 from .config import Config
 from .feedback import IterationSummary, behavior_digest, build_packet, render, stage_frames, view
 from .feedback.schema import FeedbackPacket
 from .runner import Batch, run_batch
 
-__all__ = ["Loop"]
+__all__ = ["RESUMABLE", "Loop", "RunInUse", "find_resumable"]
 
 PROMPTS = Path(__file__).resolve().parent / "prompts"
 
@@ -54,11 +55,12 @@ def _template(name: str, **values: str) -> str:
 
 
 class Loop:
-    def __init__(self, cfg: Config, run_dir: Path | None = None) -> None:
+    def __init__(self, cfg: Config, run_dir: Path | None = None, *, resume: bool = False) -> None:
         self.cfg = cfg
         stamp = time.strftime("%Y%m%d_%H%M%S")
         self.run_dir = (Path(run_dir) if run_dir else Path(cfg.out_root) / cfg.name / stamp).resolve()
         self.run_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = _lock_run(self.run_dir)
         self.tools = load_tools(cfg.tools)
         self.agent = make_agent(cfg, self.run_dir)
         self.iterations: list[dict[str, Any]] = []
@@ -66,6 +68,32 @@ class Loop:
         self.tokens: dict[str, int] = {}
         """Summed token counts, for a backend that reports no dollars."""
         self.started = time.time()
+        self.resumed = False
+        if resume:
+            self._restore()
+
+    def _restore(self) -> None:
+        """Pick a stopped run up from its directory: every iteration whose batch and feedback were
+        written counts; anything after the last of them (an iteration cut off mid-way) is redone."""
+        report_path = self.run_dir / "report.json"
+        report = json.loads(report_path.read_text()) if report_path.is_file() else {}
+        done: list[dict[str, Any]] = []
+        for record in report.get("iterations") or []:
+            it_dir = self.run_dir / "iterations" / f"k{int(record['k']):03d}"
+            if int(record["k"]) != len(done) or not (it_dir / "FEEDBACK.md").is_file() or not (
+                it_dir / "workflow" / "workflow.json"
+            ).is_file():
+                break
+            done.append(record)
+        for it_dir in sorted((self.run_dir / "iterations").glob("k[0-9][0-9][0-9]")):
+            if int(it_dir.name[1:]) >= len(done):
+                shutil.rmtree(it_dir)
+        self.iterations = done
+        # The cost so far: the session's own running total covers a round cut off before it was recorded.
+        self.spent = max(float(report.get("agent_usd") or 0.0), float(getattr(self.agent, "reported_usd", 0.0) or 0.0))
+        self.tokens = dict(report.get("agent_tokens") or {})
+        self.started = time.time() - 60.0 * float(report.get("wall_min") or 0.0)
+        self.resumed = True
 
     # ------------------------------------------------------------ records
     def log(self, event: str, **fields: Any) -> None:
@@ -89,6 +117,8 @@ class Loop:
             "agent": self.cfg.agent.kind,
             "model": self.cfg.agent.model or "(the CLI's default)",
             "feedback": self.cfg.feedback.model_dump(include={"form", "spatial", "granularity"}),
+            "skills": self.cfg.skills.mode,
+            "backend": self.cfg.execution.backend,
             "iterations": self.iterations,
             "train_curve": [
                 [it["k"], it["train"]["successes"], it["train"]["n"]] for it in self.iterations if it.get("train")
@@ -227,84 +257,112 @@ class Loop:
         if cfg.execution.backend == "drake":
             from .drake.update import ensure_current
 
-            status = ensure_current(cfg.execution.controllers_update, cfg.execution.server_record,
-                                    self.run_dir / "controllers_build.log")
+            # A resumed run keeps the controllers it has: it never rebuilds them mid-experiment.
+            policy = "check" if self.resumed else cfg.execution.controllers_update
+            status = ensure_current(policy, cfg.execution.server_record, self.run_dir / "controllers_build.log")
             self.log("controllers", status=status)
-        (self.run_dir / "config.yaml").write_text(yaml.safe_dump(json.loads(cfg.model_dump_json()), sort_keys=False))
-        self.log(
-            "start", run_dir=str(self.run_dir), task=cfg.task, agent=cfg.agent.kind, model=cfg.agent.model,
-            auth=cfg.agent.auth if cfg.agent.kind == "claude_code" else "codex login",
-            feedback=f"{'+'.join(cfg.feedback.form) or 'outcome'}/{cfg.feedback.spatial}/{cfg.feedback.granularity}",
-            **({"robosimstudio": _revision(cfg.rss())} if cfg.execution.backend == "robosimstudio"
-               else {"controllers": _controllers_revision(cfg)}),
-        )
+        revision = ({"robosimstudio": _revision(cfg.rss())} if cfg.execution.backend == "robosimstudio"
+                    else {"controllers": _controllers_revision(cfg)})
+        if self.resumed:
+            self.log("resume", at=len(self.iterations), agent_usd=round(self.spent, 4), **revision)
+        else:
+            (self.run_dir / "config.yaml").write_text(
+                yaml.safe_dump(json.loads(cfg.model_dump_json()), sort_keys=False)
+            )
+            self.log(
+                "start", run_dir=str(self.run_dir), task=cfg.task, agent=cfg.agent.kind, model=cfg.agent.model,
+                auth=cfg.agent.auth if cfg.agent.kind == "claude_code" else "codex login",
+                feedback=f"{'+'.join(cfg.feedback.form) or 'outcome'}/{cfg.feedback.spatial}/{cfg.feedback.granularity}",
+                **revision,
+            )
+        start = len(self.iterations)
         previous: Path | None = None
         feedback: str | None = None
+        if start:
+            last_dir = self.run_dir / "iterations" / f"k{start - 1:03d}"
+            previous, feedback = last_dir / "workflow", (last_dir / "FEEDBACK.md").read_text()
         streak = 0
+        for record in self.iterations:
+            train = record.get("train") or {}
+            streak = streak + 1 if train.get("n") and train.get("successes") == train.get("n") else 0
         stopped = "iterations"
+        if streak >= cfg.loop.perfect_streak:
+            stopped = "perfect_streak"
         last = cfg.loop.iterations - 1
-        for k in range(cfg.loop.iterations):
-            if self.spent >= cfg.loop.max_usd:
-                stopped = "max_usd"
-                break
-            it_dir = self.run_dir / "iterations" / f"k{k:03d}"
-            it_dir.mkdir(parents=True, exist_ok=True)
-            if feedback is None:
-                brief = _template("generate.md", instruction=cfg.instruction)
-            else:
-                brief = _template("improve.md", instruction=cfg.instruction)
-            frames = previous.parent / "frames" if previous is not None else None
-            try:
-                errors = self._propose(it_dir, previous, brief, feedback, frames)
-            except AgentError as exc:
-                # The session may have stopped mid-edit: deliver what was scored so far.
-                stopped = "agent_error"
-                self.log("stop", reason=stopped, message=str(exc)[:500])
-                break
-            record: dict[str, Any] = {"k": k}
-            if errors:
-                (it_dir / "rejected.txt").write_text("\n".join(errors) + "\n")
-                if previous is None:
-                    stopped = "no valid first policy"
-                    self.log("stop", reason=stopped, errors=len(errors))
+        try:
+            for k in range(start, cfg.loop.iterations):
+                if stopped != "iterations":
                     break
-                # The agent's edit never passed the check: the last good policy runs again.
-                shutil.copytree(previous, it_dir / "workflow")
-                record["rejected"] = True
-            else:
-                shutil.copytree(
-                    self.agent.workspace / "workflow",
-                    it_dir / "workflow",
-                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+                if self.spent >= cfg.loop.max_usd:
+                    stopped = "max_usd"
+                    break
+                it_dir = self.run_dir / "iterations" / f"k{k:03d}"
+                it_dir.mkdir(parents=True, exist_ok=True)
+                if feedback is None:
+                    brief = _template("generate.md", instruction=cfg.instruction)
+                else:
+                    brief = _template("improve.md", instruction=cfg.instruction)
+                frames = previous.parent / "frames" if previous is not None else None
+                try:
+                    errors = self._propose(it_dir, previous, brief, feedback, frames)
+                except UsageLimitError as exc:
+                    # The plan's limit: stop here; the same command resumes from the last finished iteration.
+                    stopped = "usage_limit"
+                    self.log("stop", reason=stopped, message=str(exc)[:500], resume="run the same command again")
+                    break
+                except AgentError as exc:
+                    # The session may have stopped mid-edit: deliver what was scored so far.
+                    stopped = "agent_error"
+                    self.log("stop", reason=stopped, message=str(exc)[:500])
+                    break
+                record: dict[str, Any] = {"k": k}
+                if errors:
+                    (it_dir / "rejected.txt").write_text("\n".join(errors) + "\n")
+                    if previous is None:
+                        stopped = "no valid first policy"
+                        self.log("stop", reason=stopped, errors=len(errors))
+                        break
+                    # The agent's edit never passed the check: the last good policy runs again.
+                    shutil.copytree(previous, it_dir / "workflow")
+                    record["rejected"] = True
+                else:
+                    shutil.copytree(
+                        self.agent.workspace / "workflow",
+                        it_dir / "workflow",
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+                    )
+                record["changed"] = previous is None or _differs(previous, it_dir / "workflow")
+
+                visual = "visual" in cfg.feedback.form
+                train = run_batch(
+                    cfg, it_dir / "workflow", cfg.train_episodes, it_dir, "train",
+                    record=visual, cameras=cfg.feedback.cameras or None,
                 )
-            record["changed"] = previous is None or _differs(previous, it_dir / "workflow")
+                record["train"] = {"successes": train.successes, "n": train.n, "rows": len(train.rows)}
+                self.log("train", k=k, successes=train.successes, n=train.n)
+                if k == 0 or k == last or k % max(1, cfg.loop.eval_every) == 0:
+                    self._evaluate(record, it_dir)
+                record["agent_usd"] = round(self.spent, 4)
+                self.iterations.append(record)
 
-            visual = "visual" in cfg.feedback.form
-            train = run_batch(
-                cfg, it_dir / "workflow", cfg.train_episodes, it_dir, "train",
-                record=visual, cameras=cfg.feedback.cameras or None,
-            )
-            record["train"] = {"successes": train.successes, "n": train.n, "rows": len(train.rows)}
-            self.log("train", k=k, successes=train.successes, n=train.n)
-            if k == 0 or k == last or k % max(1, cfg.loop.eval_every) == 0:
-                self._evaluate(record, it_dir)
-            record["agent_usd"] = round(self.spent, 4)
-            self.iterations.append(record)
+                feedback = self._feedback(k, it_dir, train)
+                previous = it_dir / "workflow"
+                self._report("running")
+                self._training_log()
 
-            feedback = self._feedback(k, it_dir, train)
-            previous = it_dir / "workflow"
-            self._report("running")
-            self._training_log()
-
-            streak = streak + 1 if train.n and train.successes == train.n else 0
-            if streak >= cfg.loop.perfect_streak:
-                stopped = "perfect_streak"
-                break
+                streak = streak + 1 if train.n and train.successes == train.n else 0
+                if streak >= cfg.loop.perfect_streak:
+                    stopped = "perfect_streak"
+                    break
+        except KeyboardInterrupt:
+            stopped = "interrupted"
+            self.log("stop", reason=stopped, resume="run the same command again")
 
         best = self._best()
         if best is not None:
             best_dir = self.run_dir / "iterations" / f"k{best['k']:03d}"
-            if not best.get("eval"):
+            # A run that will be resumed is not finished: no extra held-out batch now.
+            if not best.get("eval") and stopped not in RESUMABLE:
                 self._evaluate(best, best_dir)
             deliver(best_dir / "workflow", self.run_dir / "policy")
         report = self._report(stopped)
@@ -313,6 +371,68 @@ class Loop:
         shutil.rmtree(self.agent.workspace, ignore_errors=True)
         self.log("done", stopped=stopped, best_by_train=report["best_by_train"], agent_usd=report["agent_usd"])
         return report
+
+
+class RunInUse(RuntimeError):
+    """Another process is running this run directory."""
+
+
+def _lock_run(run_dir: Path):
+    """Hold ``<run_dir>/.lock`` for this process's lifetime; :class:`RunInUse` when another holds it."""
+    import fcntl
+
+    handle = (Path(run_dir) / ".lock").open("w")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        handle.close()
+        raise RunInUse(f"{run_dir} is being run by another process right now") from exc
+    handle.write(str(os.getpid()))
+    handle.flush()
+    return handle
+
+
+RESUMABLE = ("running", "interrupted", "usage_limit")
+"""How a run can stop and be picked up again: killed, Ctrl+C, or the agent's usage limit."""
+
+IGNORED_FOR_RESUME = {"loop": None, "execution": {"visualize", "record_replay", "workers", "controllers_update",
+                                                  "gpu", "timeout_s", "bus_timeout"}}
+"""Settings that do not make a different experiment: changing them still resumes the run."""
+
+
+def _experiment(doc: dict[str, Any]) -> dict[str, Any]:
+    out = dict(doc)
+    for key, fields in IGNORED_FOR_RESUME.items():
+        if fields is None:
+            out.pop(key, None)
+        elif isinstance(out.get(key), dict):
+            out[key] = {k: v for k, v in out[key].items() if k not in fields}
+    return out
+
+
+def find_resumable(cfg: Config) -> Path | None:
+    """The latest run of this experiment if it stopped before finishing, else ``None``.
+
+    The experiment is the resolved config, less the loop's limits and how the batches run
+    (``IGNORED_FOR_RESUME``). If the latest run of the same experiment finished, nothing is resumed.
+    """
+    root = Path(cfg.out_root) / cfg.name
+    if not root.is_dir():
+        return None
+    mine = _experiment(json.loads(cfg.model_dump_json()))
+    for run in sorted((p for p in root.iterdir() if p.is_dir()), reverse=True):
+        saved = run / "config.yaml"
+        if not saved.is_file():
+            continue
+        try:
+            if _experiment(yaml.safe_load(saved.read_text()) or {}) != mine:
+                continue
+        except yaml.YAMLError:
+            continue
+        report = run / "report.json"
+        stopped = json.loads(report.read_text()).get("stopped", "running") if report.is_file() else "running"
+        return run if stopped in RESUMABLE else None
+    return None
 
 
 def deliver(workflow_dir: Path, dest: Path) -> list[str]:
