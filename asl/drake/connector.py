@@ -159,6 +159,22 @@ class DrakeConnector:
             raise EpisodeTimeUp(f"the episode's {self.spec.episode_seconds:.0f} s of simulated time are spent")
         return result
 
+    def _timed(self, ctx: Any, tool: str, request: dict[str, Any], call: Any) -> dict[str, Any]:
+        """A call that may advance the simulation by an amount it decides (a C3 solve's latency)."""
+        if self.time_up:
+            raise EpisodeTimeUp(f"the episode's {self.spec.episode_seconds:.0f} s of simulated time are spent")
+        if self.lost:
+            raise ObjectLost(f"{self.lost} fell off; the episode is over")
+        t0, w0 = self._now(), time.time()
+        result = call()
+        t1 = float(result.get("t", t0))
+        if t1 > t0:
+            self.recorder.spans.append(Span(tool=tool, node=_node(ctx), t_start=t0, t_end=t1, wall_start=w0,
+                                            wall_end=time.time(), request=request, result=None, status="ok"))
+        if t1 >= self.spec.episode_seconds:
+            self.time_up = True
+        return result
+
     # ------------------------------------------------------------------ tools
     def _register(self) -> None:
         reg = self.tool_registry.register_callable
@@ -176,10 +192,6 @@ class DrakeConnector:
             if name not in objects:
                 raise ValueError(f"no object {name!r}; objects: {sorted(objects)}")
             return objects[name]
-
-        def sim_get_contacts(ctx: Any) -> dict:
-            self._count("sim.get_contacts")
-            return {"contacts": self._call("sim.contacts")}
 
         def sim_advance(ctx: Any, duration: float = 0.0) -> dict:
             self._count("sim.advance")
@@ -228,7 +240,8 @@ class DrakeConnector:
                 args["controller"] = self.params_path(controller, "controller")
             if constraints is not None:
                 args["constraints"] = constraints
-            result = self._call("c3.solve", **args)
+            # The solve takes simulated time (execution.c3_latency): the robot runs on meanwhile.
+            result = self._timed(ctx, "c3.solve", {"lcs_id": lcs_id}, lambda: self._call("c3.solve", **args))
             if not result.get("finite", True):
                 self.recorder.c3_failures += 1
             return result
@@ -252,10 +265,9 @@ class DrakeConnector:
         tools = [
             ("sim.get_state", sim_get_state, "The simulation state: time, q and v (Drake order), objects, actor, planning state."),
             ("sim.get_object_pose", sim_get_object_pose, "One object's pose and velocity."),
-            ("sim.get_contacts", sim_get_contacts, "Current contacts between bodies, with forces."),
             ("sim.advance", sim_advance, "Run the simulation on with the current OSC target."),
             ("task.get_goal", task_get_goal, "This episode's goal pose per object and the tolerance."),
-            ("scene.describe", scene_describe, "Names: state, planning state, contact groups and their candidate pairs."),
+            ("scene.describe", scene_describe, "Names: state, planning state, contact group names and sizes."),
             ("scene.signed_distance", scene_signed_distance, "Signed distance from a point to each body."),
             ("lcs.make", lcs_make, "Linearize the contact dynamics about the current state (LCSFactory)."),
             ("c3.solve", c3_solve, "Solve C3 on an LCS toward a target; returns a plan for osc.track."),

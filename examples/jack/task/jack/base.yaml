@@ -29,6 +29,12 @@ goal:
     position: [0.0, 0.0, 0.04072292788290108]
     xy_box: [[-0.03, 0.03], [-0.03, 0.03]]
 tolerance: {position_m: 0.02, angle_rad: 0.1}
+# Object pose measurement noise, one level drawn per episode: the levels of the
+# branch's jack benchmark (block_ramp's, position scaled by the jack's 2/3 size).
+pose_noise:
+  none: null
+  low: {position_std: 0.00133333, orientation_std_deg: 2.0}
+  high: {position_std: 0.00333333, orientation_std_deg: 4.0}
 defaults: ../../../../controllers/build/tasks/jack/defaults
 capture:
   surface_z: 0.0

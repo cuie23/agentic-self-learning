@@ -3,7 +3,8 @@
 
 For each iteration: how the policy did (train and, when scored, held-out
 success; per training episode the outcome, the final and closest errors to
-the goal, when the goal was first reached, and controller statistics), and
+the goal, when the goal was first reached, controller statistics, and the
+episode's wall-clock seconds), and
 what the agent thought needed to change, from its own summary of the edit it
 made after reading that iteration's feedback (``Diagnosis:`` / ``Change:``
 when ``agent.diagnosis`` is on).
@@ -55,7 +56,11 @@ def _episode(row: dict[str, Any]) -> dict[str, Any]:
         "success": bool(row.get("success")),
         "ended": row.get("close_kind", ""),
         "sim_s": row.get("sim_s"),
+        "wall_s": row.get("wall_s"),
     }
+    noise = (row.get("sampled") or {}).get("pose_noise")
+    if noise is not None:
+        out["pose_noise"] = noise
     for key, value in m.items():
         if key.startswith("pose/") and key.count("/") == 2:
             _, obj, field = key.split("/")
@@ -84,12 +89,15 @@ def collect(run_dir: Path) -> list[dict[str, Any]]:
         nxt = run_dir / "iterations" / f"k{k + 1:03d}"
         summary = _split_summary(_last_summary(nxt)) if nxt.is_dir() else {"diagnosis": "", "change": ""}
         errors = [e[key] for e in episodes for key in e if key.endswith(".position_error_m") and e[key] is not None]
+        walls = [float(e["wall_s"]) for e in episodes if e.get("wall_s") is not None]
         out.append({
             "k": k,
             "train": {"successes": sum(e["success"] for e in episodes), "n": len(episodes)},
             "eval": record.get("eval"),
             "rejected": bool(record.get("rejected")),
             "median_final_position_error_m": round(statistics.median(errors), 4) if errors else None,
+            "wall_s": {"median": round(statistics.median(walls), 1), "max": round(max(walls), 1),
+                       "total": round(sum(walls), 1)} if walls else None,
             "episodes": episodes,
             "agent_after": summary,
             "agent_usd": record.get("agent_usd"),
@@ -109,6 +117,11 @@ def _md(run_dir: Path, items: list[dict[str, Any]]) -> str:
         lines += [head, ""]
         if it.get("median_final_position_error_m") is not None:
             lines.append(f"Median final position error: {it['median_final_position_error_m']:.3f} m.")
+            lines.append("")
+        if it.get("wall_s"):
+            w = it["wall_s"]
+            lines.append(f"Episode wall-clock: median {w['median']:.1f} s, longest {w['max']:.1f} s "
+                         f"({w['total']:.1f} s summed over the batch's episodes).")
             lines.append("")
         keys = [k for k in it["episodes"][0] if k not in ("episode", "success", "ended", "error")] if it["episodes"] else []
         lines.append("| ep | ok | ended | " + " | ".join(keys) + " |")

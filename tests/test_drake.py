@@ -314,3 +314,58 @@ def test_the_no_skill_variant_differs_only_in_the_skill(task, tmp_path):
     agent = Agent(base, run)
     agent.prepare(None, "brief", None)
     assert not (agent.workspace / "SKILLS.md").exists() and not (agent.workspace / "skills").exists()
+
+
+def test_c3_latency_is_measured_by_default_and_reaches_the_server(tmp_path):
+    cfg = load_config(EXAMPLES / "block_ramp" / "config.yaml")
+    assert cfg.execution.c3_latency == "measured"
+    cmd = build_command(cfg, tmp_path, "0:2", tmp_path / "out", "train")
+    assert cmd[cmd.index("--c3-latency") + 1] == "measured"
+    assert load_config(EXAMPLES / "block_ramp" / "config.yaml", ["execution.c3_latency=0.05"]).execution.c3_latency == "0.05"
+    with pytest.raises(ValueError, match="c3_latency"):
+        load_config(EXAMPLES / "block_ramp" / "config.yaml", ["execution.c3_latency=sometimes"])
+
+
+def test_a_c3_loop_merges_into_one_span_per_node():
+    from asl.drake.capture import _merge
+
+    spans = []
+    t = 0.0
+    for _ in range(3):
+        spans.append(Span("c3.solve", "push_sg.loop", t, t + 0.02, 0, 0, {}, None, "ok"))
+        spans.append(Span("osc.track", "push_sg.loop", t + 0.02, t + 0.03, 0, 0, {}, None, "ok"))
+        t += 0.03
+    spans.append(Span("osc.track", "push_sg.retreat", t, t + 1.0, 0, 0, {}, None, "ok"))
+    merged = _merge(spans)
+    assert [(s.tool, s.node, s.calls) for s in merged] == [
+        ("c3.solve+osc.track", "push_sg.loop", 6), ("osc.track", "push_sg.retreat", 1)]
+
+
+def test_each_episode_draws_a_pose_noise_level_without_changing_its_other_draws():
+    spec = load_spec(EXAMPLES / "block_ramp" / "task", "block_ramp/base")
+    quiet = spec.model_copy(update={"pose_noise": {}})
+    initial = {"cube": [1.0, 0.0, 0.0, 0.0, 0.35, 0.2, 0.011]}
+    levels = set()
+    for ep in range(30):
+        draw, plain = spec.draw(ep, initial=initial), quiet.draw(ep, initial=initial)
+        assert (draw.objects, draw.goals, draw.mass_scale) == (plain.objects, plain.goals, plain.mass_scale)
+        assert draw == spec.draw(ep, initial=initial)  # an episode id means the same noise level and seed
+        levels.add(draw.pose_noise_level)
+        args = draw.reset_args()
+        if draw.pose_noise_level == "none":
+            assert draw.pose_noise is None and "pose_noise" not in args
+        else:
+            assert args["pose_noise"]["position_std"] == {"low": 0.002, "high": 0.005}[draw.pose_noise_level]
+            assert isinstance(args["pose_noise"]["seed"], int)
+        assert plain.pose_noise_level is None and "pose_noise" not in plain.reset_args()
+    assert levels == {"none", "low", "high"}
+
+
+@pytest.mark.parametrize("task", ["block_ramp", "jack", "wuji"])
+def test_no_tool_hands_the_policy_contact_pairs(task):
+    tools = {t["name"]: t for t in json.loads((EXAMPLES / task / "tools.json").read_text())["tools"]}
+    assert "sim.get_contacts" not in tools
+    for name in ("sim.advance", "osc.track", "lcs.make"):
+        assert '"contacts"' not in tools[name]["returns"], name
+    assert "geometry_a" not in tools["c3.solve"]["returns"]
+    assert "candidates" not in tools["scene.describe"]["returns"]

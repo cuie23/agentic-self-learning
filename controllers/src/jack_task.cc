@@ -68,13 +68,11 @@ class JackTask final : public TaskBase {
 
   json Describe() override {
     if (!sim_) Reset(json::object());
+    // The contact groups by name and size only: their pairs exist for building the LCS.
     json groups = json::array();
-    const auto& inspector = SceneInspector(*lcs_.plant, *lcs_.context);
     for (size_t g = 0; g < lcs_.contact_groups.size(); ++g) {
-      json pairs = json::array();
-      for (const auto& p : lcs_.contact_groups[g])
-        pairs.push_back({inspector.GetName(p.first()), inspector.GetName(p.second())});
-      groups.push_back({{"name", lcs_.group_names[g]}, {"candidates", pairs}});
+      groups.push_back({{"name", lcs_.group_names[g]},
+                        {"candidate_pairs", static_cast<int>(lcs_.contact_groups[g].size())}});
     }
     json boxes = json::array();
     for (int i = 0; i < 3; ++i) {
@@ -187,9 +185,7 @@ class JackTask final : public TaskBase {
   json LcsMake(const json& args) override {
     RequireSim();
     const auto options = Options(args.at("params").get<std::string>());
-    const VectorXd x = args.contains("state") ? VectorFromJson(args["state"], lcs_.n_x, "state") : LcsState();
-    const bool pose = PhaseFromArgs(args);
-    return StoreLcs(MakeLcs(&lcs_, x, options, pose), pose ? "pose" : "position");
+    return MakeLcsTool(options, args);
   }
 
   json C3Solve(const json& args) override {
@@ -211,12 +207,12 @@ class JackTask final : public TaskBase {
     s.velocity_constraints = ctl.velocity_constraints;
     s.acceleration_cost = options.ee_acceleration_cost.value_or(0);
     const auto extra = ParseConstraints(lcs_, lr.n_lambda, args.value("constraints", json()));
-    auto res = SolveC3(&lcs_, lr, target, options, qp_options_, s, extra,
-                       last_inputs_.empty() ? nullptr : &last_inputs_, sim_->time());
+    json timing;
+    auto res = SolveWithLatency(lr, target, options, s, extra, &timing);
     json out = SolveSummary(lr, res, target);
+    out.update(timing);
     out["plan_id"] = nullptr;
     if (res.finite) {
-      last_inputs_ = res.u_sol;
       LcmTrajectory traj;
       Add(&traj, "end_effector_position_target", res.actor_positions, res.timestamps);
       Add(&traj, "end_effector_force_target", res.actor_inputs, res.timestamps);
@@ -236,7 +232,7 @@ class JackTask final : public TaskBase {
   json SignedDistance(const json& args) override {
     RequireSim();
     return sim_->DistancesToPoint(Vec3FromJson(args.at("point"), "point"),
-                                  {"capsule_1", "capsule_2", "capsule_3", "ground"});
+                                  {"capsule_1", "capsule_2", "capsule_3", "ground"}, MeasuredPoses());
   }
 
   json ValidateParams(const std::string& kind, const std::string& path) override {
@@ -261,6 +257,13 @@ class JackTask final : public TaskBase {
     }
     throw std::invalid_argument("unknown parameter kind " + kind);
   }
+
+ protected:
+  void Simulate(double duration) override { Run(duration); }
+  Eigen::VectorXd MeasuredLcsState() const override { return LcsState(); }
+  std::vector<ModelInstanceIndex> ObjectInstances() const override { return {jack_}; }
+  std::vector<std::string> ObjectNames() const override { return {"jack"}; }
+  double ControlLoopDelay() const override { return settings_.controller.control_loop_delay_ms / 1000.0; }
 
  private:
   SamplingC3Options Options(const std::string& path) const {
@@ -408,7 +411,6 @@ class JackTask final : public TaskBase {
 
   json Summary() {
     json out = GetState(json::object());
-    out["contacts"] = sim_->ContactPairs();
     out.erase("q");
     out.erase("v");
     return out;

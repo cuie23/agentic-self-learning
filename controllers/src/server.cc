@@ -12,6 +12,7 @@
 //
 //   asl_c3_server --task block_ramp
 //   asl_c3_server --task block_ramp --validate c3 /abs/path/c3_options.yaml
+//   asl_c3_server --task block_ramp --c3-latency measured   (default; or off, or seconds)
 //   asl_c3_server --task block_ramp --meshcat     (draws the episode to a Meshcat on localhost;
 //                                                  the ready message carries its URL)
 //
@@ -40,12 +41,20 @@ std::unique_ptr<asl::Task> Make(const std::string& name) {
 
 asl::json Dispatch(asl::Task& task, const std::string& method, const asl::json& args) {
   if (method == "describe") return task.Describe();
-  if (method == "reset") return task.Reset(args);
-  if (method == "sim.get_state") return task.GetState(args);
-  if (method == "sim.advance") return task.Advance(args);
-  if (method == "sim.contacts") return task.Contacts(args);
+  // Replies that carry object poses are measurements: with pose noise on, the policy sees the
+  // poses with noise (the simulation, the tape and scoring keep the true ones; true_state asks
+  // for those).
+  if (method == "reset") {
+    task.SetPoseNoise(args.value("pose_noise", asl::json()));
+    return task.Measure(task.Reset(args));
+  }
+  if (method == "sim.get_state") {
+    asl::json state = task.GetState(args);
+    return args.value("true_state", false) ? state : task.Measure(std::move(state));
+  }
+  if (method == "sim.advance") return task.Measure(task.Advance(args));
   if (method == "scene.signed_distance") return task.SignedDistance(args);
-  if (method == "osc.track") return task.OscTrack(args);
+  if (method == "osc.track") return task.Measure(task.OscTrack(args));
   if (method == "lcs.make") return task.LcsMake(args);
   if (method == "c3.solve") return task.C3Solve(args);
   if (method == "tape.dump") return task.DumpTape(args);
@@ -62,10 +71,12 @@ asl::json Dispatch(asl::Task& task, const std::string& method, const asl::json& 
 int main(int argc, char** argv) {
   std::string task_name, validate_kind, validate_path;
   bool meshcat = false;
+  std::string c3_latency = "measured";
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--task" && i + 1 < argc) task_name = argv[++i];
     else if (a == "--meshcat") meshcat = true;
+    else if (a == "--c3-latency" && i + 1 < argc) c3_latency = argv[++i];
     else if (a == "--validate" && i + 2 < argc) {
       validate_kind = argv[++i];
       validate_path = argv[++i];
@@ -96,7 +107,13 @@ int main(int argc, char** argv) {
       return 1;
     }
   }
-  asl::json ready = {{"ready", task_name}};
+  try {
+    task->SetC3Latency(c3_latency);
+  } catch (const std::exception& e) {
+    send({{"id", nullptr}, {"ok", false}, {"error", std::string("startup: ") + e.what()}});
+    return 2;
+  }
+  asl::json ready = {{"ready", task_name}, {"c3_latency", c3_latency}};
   if (meshcat) {
     try {
       drake::geometry::MeshcatParams params;

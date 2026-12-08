@@ -1,0 +1,8 @@
+# ../config.yaml (with the contact-implicit-control skill), plus a paragraph in every
+# brief asking the agent to plan the contact-rich part with C3 rather than the OSC alone.
+# Its runs go to outputs/jack_encourage_c3/. From the repository root:
+#   uv run asl-run --config examples/jack/configs/encourage_c3.yaml
+base: ../config.yaml
+name: jack_encourage_c3
+agent:
+  encourage_c3: true

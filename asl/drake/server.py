@@ -53,7 +53,7 @@ class ControllerServer:
     """One running ``asl_c3_server``; :meth:`call` sends a request and waits for its answer."""
 
     def __init__(self, task: str, *, info: dict[str, Any] | None = None, log: Path | None = None,
-                 timeout_s: float = 300.0, meshcat: bool = False) -> None:
+                 timeout_s: float = 300.0, meshcat: bool = False, c3_latency: str = "measured") -> None:
         self.info = info or server_info()
         self.task = task
         self.timeout_s = float(timeout_s)
@@ -61,7 +61,8 @@ class ControllerServer:
         env = dict(os.environ)
         env.setdefault("OMP_NUM_THREADS", "4")
         self._proc = subprocess.Popen(
-            [self.info["binary"], "--task", task, *(["--meshcat"] if meshcat else [])],
+            [self.info["binary"], "--task", task, "--c3-latency", str(c3_latency),
+             *(["--meshcat"] if meshcat else [])],
             cwd=self.info["cwd"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,

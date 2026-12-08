@@ -1,3 +1,7 @@
+# uv run asl-run --config examples/block_ramp/config.yaml
+# uv run asl-run --config examples/block_ramp/configs/no_skill.yaml
+# uv run asl-watch --open
+
 # Settings of the block_ramp C3 controller around a solve (from the reference's
 # sampling_c3_controller_params.yaml and reposition_params.yaml): pass to
 # c3.solve as `controller`. Fields left out keep these values.

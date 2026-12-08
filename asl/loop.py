@@ -42,7 +42,7 @@ from .feedback import IterationSummary, behavior_digest, build_packet, render, s
 from .feedback.schema import FeedbackPacket
 from .runner import Batch, run_batch
 
-__all__ = ["RESUMABLE", "Loop", "RunInUse", "find_resumable"]
+__all__ = ["RESUMABLE", "Loop", "RunInUse", "config_changes", "find_resumable"]
 
 PROMPTS = Path(__file__).resolve().parent / "prompts"
 
@@ -172,6 +172,7 @@ class Loop:
                 turns=result.turns,
                 changed=result.changed,
                 errors=len(errors),
+                **({"trials": _trials(it_dir / "agent" / f"round{round_}")} if self.cfg.agent.trials else {}),
             )
             (it_dir / "agent" / f"round{round_}" / "summary.md").write_text(result.summary + "\n")
             if not errors:
@@ -302,6 +303,9 @@ class Loop:
                     brief = _template("generate.md", instruction=cfg.instruction)
                 else:
                     brief = _template("improve.md", instruction=cfg.instruction)
+                if cfg.agent.encourage_c3:
+                    tune = " and try it on single pushes with `./try.sh`" if cfg.agent.trials else ""
+                    brief += "\n\n" + _template("encourage_c3.md", tune=tune)
                 frames = previous.parent / "frames" if previous is not None else None
                 try:
                     errors = self._propose(it_dir, previous, brief, feedback, frames)
@@ -377,6 +381,12 @@ class RunInUse(RuntimeError):
     """Another process is running this run directory."""
 
 
+def _trials(round_dir: Path) -> int:
+    """How many ``./try.sh`` trials the session ran in a round."""
+    trials = Path(round_dir) / "trials"
+    return sum(1 for p in trials.iterdir() if p.is_dir() and p.name.isdigit()) if trials.is_dir() else 0
+
+
 def _lock_run(run_dir: Path):
     """Hold ``<run_dir>/.lock`` for this process's lifetime; :class:`RunInUse` when another holds it."""
     import fcntl
@@ -392,12 +402,12 @@ def _lock_run(run_dir: Path):
     return handle
 
 
-RESUMABLE = ("running", "interrupted", "usage_limit")
-"""How a run can stop and be picked up again: killed, Ctrl+C, or the agent's usage limit."""
+RESUMABLE = ("running", "interrupted", "usage_limit", "agent_error")
+"""How a run can stop short of its limits: killed, Ctrl+C, the agent's usage limit, or an agent error."""
 
 IGNORED_FOR_RESUME = {"loop": None, "execution": {"visualize", "record_replay", "workers", "controllers_update",
                                                   "gpu", "timeout_s", "bus_timeout"}}
-"""Settings that do not make a different experiment: changing them still resumes the run."""
+"""Settings that do not make a different experiment: changing them is not reported on resume."""
 
 
 def _experiment(doc: dict[str, Any]) -> dict[str, Any]:
@@ -411,28 +421,38 @@ def _experiment(doc: dict[str, Any]) -> dict[str, Any]:
 
 
 def find_resumable(cfg: Config) -> Path | None:
-    """The latest run of this experiment if it stopped before finishing, else ``None``.
+    """The latest run under ``<out_root>/<name>/``, whatever it stopped on, else ``None``.
 
-    The experiment is the resolved config, less the loop's limits and how the batches run
-    (``IGNORED_FOR_RESUME``). If the latest run of the same experiment finished, nothing is resumed.
+    The latest run is always the one picked up: start a new one with ``--fresh``. A finished
+    run resumes too; raise ``loop.iterations`` to run it further.
     """
     root = Path(cfg.out_root) / cfg.name
     if not root.is_dir():
         return None
+    runs = sorted((p for p in root.iterdir() if p.is_dir() and (p / "config.yaml").is_file()), reverse=True)
+    return runs[0] if runs else None
+
+
+def config_changes(cfg: Config, run_dir: Path) -> list[str]:
+    """The settings, as dotted keys, that differ between *cfg* and the config *run_dir* was started
+    with, less those that do not make a different experiment (``IGNORED_FOR_RESUME``) and settings
+    added to the config schema after the run started (absent from its ``config.yaml``)."""
+    try:
+        saved = _experiment(yaml.safe_load((Path(run_dir) / "config.yaml").read_text()) or {})
+    except (OSError, yaml.YAMLError):
+        return ["config.yaml (unreadable)"]
     mine = _experiment(json.loads(cfg.model_dump_json()))
-    for run in sorted((p for p in root.iterdir() if p.is_dir()), reverse=True):
-        saved = run / "config.yaml"
-        if not saved.is_file():
-            continue
-        try:
-            if _experiment(yaml.safe_load(saved.read_text()) or {}) != mine:
-                continue
-        except yaml.YAMLError:
-            continue
-        report = run / "report.json"
-        stopped = json.loads(report.read_text()).get("stopped", "running") if report.is_file() else "running"
-        return run if stopped in RESUMABLE else None
-    return None
+    changes: list[str] = []
+
+    def walk(a: Any, b: Any, path: str) -> None:
+        if isinstance(a, dict) and isinstance(b, dict):
+            for key in sorted(a, key=str):
+                walk(a[key], b.get(key), f"{path}.{key}" if path else str(key))
+        elif a != b:
+            changes.append(path)
+
+    walk(saved, mine, "")
+    return changes
 
 
 def deliver(workflow_dir: Path, dest: Path) -> list[str]:

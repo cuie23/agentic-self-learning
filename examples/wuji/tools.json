@@ -19,12 +19,6 @@
    "returns": "{\"pose\", \"q\": [qw,qx,qy,qz,x,y,z], \"angular_velocity\": [wx,wy,wz], \"linear_velocity\": [vx,vy,vz]} (world frame)"
   },
   {
-   "name": "sim.get_contacts",
-   "summary": "The contacts in the simulation now.",
-   "params": [],
-   "returns": "{\"contacts\": [{\"body_a\", \"body_b\", \"force_on_b\": [N, world], \"point\", \"depth\"}]}"
-  },
-  {
    "name": "sim.advance",
    "summary": "Let the simulation run on for duration seconds, the OSC holding its current target.",
    "params": [
@@ -33,7 +27,7 @@
      "required": true
     }
    ],
-   "returns": "the state, as sim.get_state, plus \"contacts\" (without q and v)"
+   "returns": "the state, as sim.get_state (without q and v)"
   },
   {
    "name": "task.get_goal",
@@ -43,13 +37,13 @@
   },
   {
    "name": "scene.describe",
-   "summary": "Names: the plant's positions and velocities, the planning state and input C3 uses, and the contact groups with their candidate geometry pairs.",
+   "summary": "Names: the plant's positions and velocities, the planning state and input C3 uses, and the names of the contact groups (in the order resolve_contacts_to_lists uses) with how many candidate pairs each has.",
    "params": [],
-   "returns": "{\"position_names\", \"velocity_names\", \"joint_lower\", \"joint_upper\", \"effort_limits\", \"initial_joints\", \"fingertip_bodies\", \"lcs_state_names\", \"lcs_input_names\", \"contact_groups\": [{\"name\", \"candidates\": [[geometry_a, geometry_b], ...]}], \"sim_dt\"}"
+   "returns": "{\"position_names\", \"velocity_names\", \"joint_lower\", \"joint_upper\", \"effort_limits\", \"initial_joints\", \"fingertip_bodies\", \"lcs_state_names\", \"lcs_input_names\", \"contact_groups\": [{\"name\", \"candidate_pairs\"}], \"sim_dt\"}"
   },
   {
    "name": "scene.signed_distance",
-   "summary": "With point: its signed distance to the cube and the palm. With joints (a hand posture, 20 values): every hand link's signed distance to the cube at that posture, the cube where it is now. Negative is inside.",
+   "summary": "With point: its signed distance to the cube and the palm. With joints (a hand posture, 20 values): every hand link's signed distance to the cube at that posture, the cube where it is now. Negative is inside, with the object at its measured (noisy) pose.",
    "params": [
     {
      "name": "point",
@@ -64,7 +58,7 @@
   },
   {
    "name": "lcs.make",
-   "summary": "LCSFactory: linearize the contact dynamics of the planning model about the current state, with each contact group resolved to its closest pairs. params is a C3 options file.",
+   "summary": "LCSFactory: linearize the contact dynamics of the planning model about the current state, with each contact group resolved to its closest pairs at the measured state (which pairs it kept is internal to the LCS and not reported). params is a C3 options file.",
    "params": [
     {
      "name": "params",
@@ -80,11 +74,11 @@
      "required": false
     }
    ],
-   "returns": "{\"lcs_id\", \"N\", \"dt\", \"phase\", \"n_x\", \"n_u\", \"n_lambda\", \"state_names\", \"input_names\", \"x0\", \"contacts\": [{\"group\", \"geometry_a\", \"geometry_b\", \"body_a\", \"body_b\", \"distance\", \"normal_BA_W\"}]}. phase is \"pose\" (default) or \"position\": which set of costs and planning dt in the options file applies; state overrides the planning state to linearize about"
+   "returns": "{\"lcs_id\", \"N\", \"dt\", \"phase\", \"n_x\", \"n_u\", \"n_lambda\", \"state_names\", \"input_names\", \"x0\", \"predicted_x0\" (with use_predicted_x0_c3: x0 is the previous plan's prediction of the state when this plan starts)}. phase is \"pose\" (default) or \"position\": which set of costs and planning dt in the options file applies; state overrides the planning state to linearize about"
   },
   {
    "name": "c3.solve",
-   "summary": "Solve C3 on an LCS toward a target and return a plan for osc.track. params is the same C3 options file; controller is the controller settings file; constraints are extra linear constraints.",
+   "summary": "Solve C3 on an LCS toward a target and return a plan for osc.track. The solve takes time, as on the robot: the simulation runs on meanwhile with the controller's previous target, and the call returns when the plan is ready (at time t, latency_s after the LCS's state). params is the same C3 options file; controller is the controller settings file; constraints are extra linear constraints.",
    "params": [
     {
      "name": "lcs_id",
@@ -113,11 +107,11 @@
      "required": false
     }
    ],
-   "returns": "{\"plan_id\" (null when the solve was not finite), \"finite\", \"solve_ms\", \"N\", \"dt\", \"start_time\", \"actor_plan\": [the actor's planned coordinates per knot], \"objects\": {\"cube\": {\"predicted_pose_at_horizon\", \"predicted_position_error_at_horizon\", \"predicted_angle_error_at_horizon\"}}, \"planned_contact_forces\": [{\"pair\", \"group\", \"geometry_a\", \"geometry_b\", \"peak_planned_force_sum\"}], \"constraints\"}; with return_plan also \"x_plan\", \"u_plan\", \"lambda_plan\". target: {\"objects\": {\"cube\": pose or [qw,qx,qy,qz,x,y,z]}, \"joints\"?: [20] (default: the joint angles the LCS was made at)}. constraints: [{\"name\", \"variable\": \"state\"|\"input\"|\"force\"|\"stage\", \"coeffs\": {state_or_input_name: coefficient} or \"A\": [full row], \"lower\", \"upper\"}] (bounds may be null, \"inf\" or \"-inf\"; state and input constraints apply at every knot)"
+   "returns": "{\"plan_id\" (null when the solve was not finite), \"t\", \"latency_s\", \"filtered_solve_time_s\", \"finite\", \"solve_ms\", \"N\", \"dt\", \"start_time\", \"actor_plan\": [the actor's planned coordinates per knot], \"objects\": {\"cube\": {\"predicted_pose_at_horizon\", \"predicted_position_error_at_horizon\", \"predicted_angle_error_at_horizon\"}}, \"planned_contact_forces\": {group name: the largest planned force on any of its contacts}, \"constraints\"}; with return_plan also \"x_plan\", \"u_plan\", \"lambda_plan\". target: {\"objects\": {\"cube\": pose or [qw,qx,qy,qz,x,y,z]}, \"joints\"?: [20] (default: the joint angles the LCS was made at)}. constraints: [{\"name\", \"variable\": \"state\"|\"input\"|\"force\"|\"stage\", \"coeffs\": {state_or_input_name: coefficient} or \"A\": [full row], \"lower\", \"upper\"}] (bounds may be null, \"inf\" or \"-inf\"; state and input constraints apply at every knot)"
   },
   {
    "name": "osc.track",
-   "summary": "Run the simulation for duration seconds with the joint-space controller (joint PD; with a C3 plan, plus its planned torques as feedforward) tracking a C3 plan (plan_id) or joint waypoints. params is an OSC parameter file (default: the reference OSC).",
+   "summary": "Run the simulation for duration seconds with the joint-space controller (a joint OSC QP; with a C3 plan, plus its planned torques as feedforward) tracking a C3 plan (plan_id) or joint waypoints. params is an OSC parameter file (default: the reference OSC).",
    "params": [
     {
      "name": "duration",
@@ -137,7 +131,7 @@
      "file_kind": "osc"
     }
    ],
-   "returns": "the state, as sim.get_state, plus \"contacts\" (without q and v). waypoints: [{\"t\": seconds from now, \"joints\": [20] (within the joint limits), \"torques\"?: [20] feedforward}], linear between them and held after the last. A plan is tracked on its own clock (its knots are at start_time + k dt) and its last knot is held"
+   "returns": "the state, as sim.get_state (without q and v). waypoints: [{\"t\": seconds from now, \"joints\": [20] (within the joint limits), \"torques\"?: [20] feedforward}], linear between them and held after the last. A plan is tracked on its own clock (its knots are at start_time + k dt) and its last knot is held"
   }
  ]
 }

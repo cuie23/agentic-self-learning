@@ -52,6 +52,17 @@ true` also saves each visualized episode as `<episode>/replay.html`, a
 standalone page to scrub through afterwards (5 to 7 MB each). On a remote
 machine, forward port 8800 and the viewer ports (7000 up) to your browser.
 
+To watch Wuji episodes after they ran, replay their captures in one Meshcat
+on port 7000 (pydrake is not a dependency, hence `--with drake`):
+
+```bash
+uv run --with drake asl-replay outputs/wuji/<timestamp>                 # the delivered iterate's training episodes
+uv run --with drake asl-replay outputs/rollout/wuji --episode 22        # an asl-rollout batch
+uv run --with drake asl-replay <episode or batch dir> --html out.html   # a standalone page instead
+```
+
+Held-out batches in a run are not captured; record them with `asl-rollout`.
+
 ## What the agent gets
 
 | | |
@@ -67,17 +78,72 @@ The tools are the same names on every task:
 
 | Tool | |
 |---|---|
-| `sim.get_state`, `sim.get_object_pose`, `sim.get_contacts` | Read the simulation |
+| `sim.get_state`, `sim.get_object_pose` | Read the measured state |
 | `sim.advance` | Run on with the current OSC target |
 | `task.get_goal` | This episode's goal pose and the tolerance |
-| `scene.describe`, `scene.signed_distance` | Names, contact groups, limits; distances (on the hand, for a whole joint posture) |
+| `scene.describe`, `scene.signed_distance` | Names, contact group names and sizes, limits; distances at the measured object pose (on the hand, for a whole joint posture) |
 | `lcs.make` | LCSFactory at the current state |
 | `c3.solve` | C3 toward a target on an LCS; extra linear constraints (`constraints`) |
 | `osc.track` | Track a C3 plan, or waypoints the policy writes, for a duration |
 
+No tool reports contacts. The contact pairs exist only to build the LCS:
+- `lcs.make` resolves each group to its closest pairs at the measured state
+  and keeps which ones it chose to itself.
+- `scene.describe` gives each group's name and number of candidate pairs,
+  which is all `resolve_contacts_to_lists` needs.
+- `c3.solve` reports the planned force per group, not per pair.
+
+The simulation's true contacts reach only the recording, which the feedback
+reads after the batch.
+
 The agent may edit only `workflow/`, its parameter files included
 (`workflow/params/`); see `controllers/README.md` for how the controllers
 stay fixed.
+
+## Trying subgraphs while writing
+
+With `agent.trials` above 0 (the examples set 20), the session also gets
+`./try.sh`. It runs subgraphs of the policy alone in Drake, in the order
+named, before the training batch:
+
+```bash
+./try.sh push                                   # a subgraph alone; its inputs from --inputs
+./try.sh locate push --episode 3 --seconds 10   # inputs bound from earlier subgraphs
+./try.sh push --inputs '{"goal": {"position": {...}, "rotation": {...}}}'
+```
+
+Each run prints, for that one episode:
+- what `FEEDBACK.md` would say about it, under the run's own feedback
+  condition;
+- the last subgraph's exit label;
+- any error and its traceback;
+- the number of C3 solves and their simulated time;
+- the end of what the policy's scripts printed.
+
+This lets the agent tune C3 on one push and see how the controller behaves
+before the whole policy is committed to a batch.
+
+- **Episodes.** Trial episodes are drawn by the task's own sampler with ids
+  from 100000 up, so they are never training or held-out episodes. By
+  default each trial uses a new one; `--episode N` repeats one.
+- **Limits.** Each agent round gets `agent.trials` runs, of at most
+  `agent.trial_seconds` simulated seconds each (0 means the episode's length).
+  One trial runs at a time. Trials use the agent's turns, which is why the
+  examples raise `max_turns` to 120.
+- **The same rules as a batch.** The policy must pass `./validate.sh` before a
+  trial starts. It runs without credentials, with the same tools, parameter
+  files and solve latency. With `execution.visualize`, it is drawn live for
+  `asl-watch`.
+- **Records.** Every trial is kept in
+  `iterations/kNNN/agent/roundR/trials/NNN/` with its request, the policy
+  snapshot it ran, its batch and capture, and `report.md`. The ledger's
+  `agent` event counts them (`trials`).
+
+Trials do not count toward the training batch, and the agent sees nothing
+of the held-out episodes either way. They do break with the paper's
+protocol, in which the agent saw the simulator only through each
+iteration's training batch. For runs comparable to the paper, set
+`agent.trials: 0`.
 
 ## Episodes
 
@@ -90,6 +156,36 @@ random yaw, near the centre; the hand's is the start turned 180° about the
 vertical. Every task is scored on the settled scene: within 0.02 m and
 0.1 rad of the goal pose. An object that falls off ends the episode.
 
+Each episode also draws one level of object pose measurement noise: none,
+low or high. This follows dairlib's `ObjectPoseNoise`, which adds Gaussian
+noise to the object state the controller receives:
+- **Position:** a standard deviation on each of x, y and z.
+- **Orientation:** a small rotation, with a standard deviation on each of
+  roll, pitch and yaw, composed onto the true orientation.
+- **Timing:** the noise is drawn independently for each moment of simulated
+  time, so two reads at the same moment agree.
+
+The noise is on what the policy and C3 receive, never on the simulation:
+- **Noisy:** every object pose a tool returns, the object entries of `q` and
+  `lcs_state`, the state `lcs.make` linearizes about (so its contact
+  resolution follows the measurement, as LCSFactory's does in dairlib), and
+  `scene.signed_distance`, which measures to the object at its measured pose.
+- **Exact:** velocities and the robot's state.
+- **True state:** the tape, the feedback and the scoring use the true poses.
+
+The levels are in each task document's `pose_noise`:
+
+| Task | Low | High | Source |
+|---|---|---|---|
+| block_ramp | 2 mm, 2° | 5 mm, 4° | The branch's benchmark |
+| jack | 1.3 mm, 2° | 3.3 mm, 4° | The branch's benchmark |
+| Wuji | 1 mm, 2° | 2.5 mm, 4° | block_ramp's levels with position scaled to the 4 cm cube; the branch has no Wuji levels yet |
+
+`TASK.md` tells the agent the levels but not which one an episode drew. The
+feedback doesn't show it either; `training_log.md` does, in its
+`pose_noise` column. Remove `pose_noise` from a task document to turn the
+noise off.
+
 ## Feedback and logs
 
 A Drake batch is written in RoboSimStudio's batch layout and capture format
@@ -97,14 +193,29 @@ A Drake batch is written in RoboSimStudio's batch layout and capture format
 evaluator's `pose/<object>` metrics are a goal family of their own: the
 feedback grades distance and angle to the goal pose at every step.
 `training_log.md` lists, per iteration, the train and held-out success, per
-episode the final and closest errors, when the goal was first reached and
-how many C3 solves ran, and the agent's own diagnosis of what needed to
-change (`agent.diagnosis: true` asks it for one).
+episode the final and closest errors, when the goal was first reached, how
+many C3 solves ran and how long the episode took in simulated and wall-clock
+seconds (`sim_s`, `wall_s`; with each batch's median and longest), and the
+agent's own diagnosis of what needed to change (`agent.diagnosis: true` asks
+it for one).
+
+## Solve time
+
+By default a C3 solve takes simulated time, as dairlib's controller runs on
+the robot (`execution.c3_latency: measured`): `c3.solve` measures how long
+the linearization and the solve took (wall clock), runs the simulation on
+for that long with the controller's previous target, and returns when the
+plan is ready. The plan is timed from the state it was made from, offset by
+the filtered solve time (`solve_time_filter_alpha`); with
+`use_predicted_x0_c3` (block_ramp's defaults), `lcs.make` starts each plan
+from where the previous plan puts the robot when the new one begins,
+clamped by `nominal_ee_accel`, as `LLMC3Controller` does. On this machine a
+solve takes about 20 ms on block_ramp and 60 ms on the jack and the hand,
+more when episodes compete for the CPU, so results depend somewhat on the
+machine and its load. `c3_latency: 0.05` makes every solve take a fixed
+0.05 s (reproducible); `off` makes the simulation wait for every solve.
 
 ## Known differences from the reference
-
-- Lockstep: a C3 solve takes no simulated time (the reference's plans arrive
-  after the solve's wall-clock time).
 - No repositioning controller: moving the robot to a starting point without
   disturbing the object is the policy's job (`osc.track` waypoints, with
   `scene.signed_distance` to check them).

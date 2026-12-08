@@ -16,7 +16,7 @@ build used, and every run's ledger records it too.
 |---|---|---|---|
 | `block_ramp` | `examples/sampling_c3/franka_sim.cc`'s plant | `franka_osc_controller.cc`'s diagram, without LCM | `franka_LLM_c3_controller.cc`: EE sphere, `cube_controller.sdf`, the ramp |
 | `jack` | `examples/trifinger_LLM/trifinger_sim.cc`'s plant | `trifinger_llm::Control` | `trifinger_llm::ReducedModel` |
-| `wuji` | `examples/wuji/wuji_sim.cc`'s plant, configured as `wuji_LLM_sim.pmd` | `wuji::WujiControl` (joint PD, torque feedforward) | `WujiC3Controller`'s (joint space, fitted contact spheres, palm tiles) |
+| `wuji` | `examples/wuji/wuji_sim.cc`'s plant, configured as `wuji_LLM_sim.pmd` | `wuji::WujiControl` (joint OSC QP, torque feedforward) | `WujiC3Controller`'s (joint space, URDF link meshes, palm tiles, filleted cube mesh) |
 
 `lcs.make` and `c3.solve` are the C3-mode path of dairlib's
 `LLMC3Controller::ComputePlan`, split in two (`src/c3_pipeline.cc`; the
@@ -31,10 +31,14 @@ The reference runs the simulation, the OSC and C3 as separate processes over
 LCM in real time. Here the simulation advances only inside `osc.track` and
 `sim.advance`: at every simulation step (or every controller period) the OSC
 reads the measured state and its command is held for the step, as
-`LcmDrivenLoop` would run it on each state message. A solve takes no
-simulated time, so the same policy gives the same episode however fast the
-machine is. Each plan is executed on its own clock: its knots are at the
-time the solve started plus `k * dt`.
+`LcmDrivenLoop` would run it on each state message. A C3 solve takes
+simulated time (`--c3-latency measured`, the default): its measured
+wall-clock time (with the linearization's), during which the simulation runs
+on with the previous target, as on the robot. Plans are timed and started as
+`LLMC3Controller` does (filtered solve time, predicted start state). With
+`--c3-latency off` a solve takes no simulated time, and with a number of
+seconds a fixed time, so the same policy gives the same episode on any
+machine.
 
 ## Build
 
@@ -74,13 +78,24 @@ change.
                                                     {"id": 7, "ok": false, "error": "..."}
 ```
 
-Methods: `describe`, `reset`, `sim.get_state`, `sim.advance`, `sim.contacts`,
+Methods: `describe`, `reset`, `sim.get_state`, `sim.advance`,
 `scene.signed_distance`, `osc.track`, `lcs.make`, `c3.solve`, `tape.dump`,
 `validate`, `ping`, `shutdown`. Everything else the process prints goes to
 stderr. `asl_c3_server --task T --validate KIND PATH` loads a parameter file
 (`c3`, `osc` or `c3_controller`) with the controllers' own YAML structs and,
 for `c3`, makes a trial solve; the policy check (`asl.check`) runs exactly
 this.
+
+`reset` takes an optional `pose_noise` argument,
+`{position_std, orientation_std_deg, seed}`. It turns on dairlib's
+`ObjectPoseNoise` arithmetic for the measurement:
+- The replies of `reset`, `sim.get_state`, `sim.advance` and `osc.track`
+  carry the object poses with noise.
+- `lcs.make` linearizes about the noisy pose, and `scene.signed_distance`
+  measures to it.
+- The simulation and the tape stay exact. `sim.get_state` with
+  `true_state: true` returns the true poses, which the batch runner uses for
+  scoring.
 
 ## What a policy can change
 

@@ -88,6 +88,7 @@ def build_command(
             cmd.append("--capture-state")
         if ex.server_record:
             cmd += ["--server-record", str(ex.server_record)]
+        cmd += ["--c3-latency", str(ex.c3_latency)]
         if ex.visualize:
             cmd += ["--visualize", str(int(ex.visualize))]
             if ex.record_replay:

@@ -81,10 +81,19 @@ void SimCore::ScaleFriction(const drake::multibody::Body<double>& body, double s
   }
 }
 
-json SimCore::DistancesToPoint(const Eigen::Vector3d& p,
-                               const std::vector<std::string>& bodies) const {
+json SimCore::DistancesToPoint(const Eigen::Vector3d& p, const std::vector<std::string>& bodies,
+                               const InstancePoses& poses) const {
+  std::unique_ptr<drake::systems::Context<double>> root;
+  const drake::systems::Context<double>* context = plant_context;
+  if (!poses.empty()) {
+    root = diagram->CreateDefaultContext();
+    root->SetTimeStateAndParametersFrom(simulator->get_context());
+    auto& pc = diagram->GetMutableSubsystemContext(*plant, root.get());
+    for (const auto& [instance, q] : poses) plant->SetPositions(&pc, instance, q);
+    context = &pc;
+  }
   const auto& query = plant->get_geometry_query_input_port()
-                          .Eval<drake::geometry::QueryObject<double>>(*plant_context);
+                          .Eval<drake::geometry::QueryObject<double>>(*context);
   const auto& inspector = query.inspector();
   std::map<std::string, double> best;
   for (const auto& name : bodies) best[name] = std::numeric_limits<double>::infinity();

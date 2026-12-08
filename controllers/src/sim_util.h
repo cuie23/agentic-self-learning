@@ -45,7 +45,11 @@ struct SimCore {
   /// Multiplies the Coulomb friction of a body's collision geometries by `scale`.
   void ScaleFriction(const drake::multibody::Body<double>& body, double scale);
   /// Signed distance from a point to each named body's collision geometry (minimum per body).
-  json DistancesToPoint(const Eigen::Vector3d& p, const std::vector<std::string>& bodies) const;
+  /// With `poses`, the named model instances are first placed at those positions (on a copy of
+  /// the scene; the simulation is untouched), e.g. objects at their measured poses.
+  using InstancePoses = std::vector<std::pair<drake::multibody::ModelInstanceIndex, Eigen::VectorXd>>;
+  json DistancesToPoint(const Eigen::Vector3d& p, const std::vector<std::string>& bodies,
+                        const InstancePoses& poses = {}) const;
   /// Current contacts: bodies, force on body B (world), point, penetration depth.
   json ContactPairs() const;
   /// Every body: index, name, model instance, whether it is floating.

@@ -109,7 +109,7 @@ std::vector<SortedPair<GeometryId>> ResolveContactPairs(
           *m.plant, *m.context, m.contact_groups[i], n);
     } else if (one_per_body_pair) {
       active = dairlib::systems::LLMC3Controller::GetClosestPairsOnePerBodyPair(
-          *m.plant, *m.context, m.contact_groups[i], n);
+          *m.plant, *m.context, m.contact_groups[i], n, m.actor.contact_resolution_body_alias);
     } else {
       active = c3::multibody::LCSFactory::GetNClosestContactPairs(
           *m.plant, *m.context, m.contact_groups[i], n);
@@ -308,14 +308,7 @@ C3Result SolveC3(LcsModel* m, const LcsResult& lr, const VectorXd& target_in,
       add(row, lower[joint], upper[joint], c3::ConstraintVariable::STATE,
           "joint limit " + m->state_names[joint]);
     }
-    for (size_t i = 0; i < wl.size(); ++i) {
-      for (int object = 0; object < m->actor.num_objects; ++object) {
-        RowVectorXd row = RowVectorXd::Zero(n_x);
-        row.segment<3>(n_ee + 7 * object + 4) = wl[i].head<3>().transpose();
-        add(row, wl[i][3], wl[i][4], c3::ConstraintVariable::STATE,
-            "workspace_limits[" + std::to_string(i) + "] object " + std::to_string(object));
-      }
-    }
+    // No object pose limits in joint space (the reference dropped workspace_limits there).
   }
   for (int ee = 0; s.position_constraints &&
                    ee < static_cast<int>(o.end_effector_workspace_limits.size());
@@ -412,6 +405,61 @@ C3Result SolveC3(LcsModel* m, const LcsResult& lr, const VectorXd& target_in,
     }
   }
   return res;
+}
+
+// LLMC3Controller::ResolvePredictedEEState and ClampEndEffectorAcceleration.
+VectorXd PredictPlanStart(const LcsModel& m, const SamplingC3Options& o, const VectorXd& x_measured,
+                          PlanPrediction* p) {
+  VectorXd x = x_measured;
+  const VectorXd x_from_last = x_measured;
+  if (p->x_pred_curr_plan.size() == m.n_x && o.use_predicted_x0_c3) {
+    const int blocks = m.actor.joint_space ? 1 : m.actor.num_end_effectors;
+    const int width = m.actor.n_ee / blocks;
+    const double dt = std::min(0.1, p->filtered_solve_time);
+    const double a = o.nominal_ee_accel;
+    for (int b = 0; b < blocks; ++b) {
+      const int start = b * width;
+      const VectorXd curr = x.segment(start, width);
+      const VectorXd last = x_from_last.segment(start, width);
+      const bool have_last = p->x_pred_from_last_loop.size() == m.n_x && !p->x_pred_from_last_loop.isZero();
+      if (have_last && o.use_predicted_x0_reset_mechanism) {
+        const VectorXd pred = p->x_pred_from_last_loop.segment(start, width);
+        if ((curr - last).norm() < (curr - pred).norm() && (curr - pred).norm() > 0.01) continue;
+      }
+      for (int i = start; i < start + width; ++i) {
+        x[i] = std::clamp(p->x_pred_curr_plan[i], x[i] - a * dt * dt, x[i] + a * dt * dt);
+        x[m.n_q + i] = std::clamp(p->x_pred_curr_plan[m.n_q + i], x[m.n_q + i] - a * dt, x[m.n_q + i] + a * dt);
+      }
+    }
+  }
+  p->x_pred_from_last_loop = x;
+  return x;
+}
+
+// LLMC3Controller::UpdateC3ExecutionTrajectory: x_pred_curr_plan_.
+void RecordPlan(const LcsModel& m, const C3Result& r, double planned_at, PlanPrediction* p) {
+  const int N = static_cast<int>(r.x_sol.size());
+  if (N == 0 || !r.finite) return;
+  const double f = p->filtered_solve_time;
+  if (f < (N - 1) * r.dt) {
+    const int i = static_cast<int>(f / r.dt);
+    const double frac = f / r.dt - i;
+    p->x_pred_curr_plan = r.x_sol[i] + frac * (r.x_sol[i + 1] - r.x_sol[i]);
+  } else {
+    p->x_pred_curr_plan = r.x_sol[N - 1];
+  }
+  p->planned_at = planned_at;
+  (void)m;
+}
+
+// The end of LLMC3Controller::ComputePlan (joint-space actors set it to the latest solve's time).
+void UpdateSolveTime(const LcsModel& m, const SamplingC3Options& o, double elapsed, PlanPrediction* p) {
+  if (m.actor.joint_space) {
+    p->filtered_solve_time = elapsed;
+  } else {
+    const double alpha = o.solve_time_filter_alpha;
+    p->filtered_solve_time = (1 - alpha) * elapsed + alpha * p->filtered_solve_time;
+  }
 }
 
 static double Bound(const json& j, double fallback) {

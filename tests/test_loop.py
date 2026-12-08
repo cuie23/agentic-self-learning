@@ -139,7 +139,7 @@ def test_ctrl_c_then_the_same_run_resumes_at_the_iteration_it_lost(tmp_path, bat
     assert agent["it"].seen[0] == (run / "iterations" / "k000" / "FEEDBACK.md").read_text()
     events = [json.loads(line)["event"] for line in (run / "ledger.jsonl").read_text().splitlines()]
     assert events.count("start") == 1 and events.count("resume") == 1
-    assert loop_module.find_resumable(cfg) is None  # finished: the next run is a new one
+    assert loop_module.find_resumable(cfg) == run  # the latest run always resumes; --fresh starts anew
 
 
 def test_a_usage_limit_stops_the_run_so_it_can_resume(tmp_path, batch_dir, monkeypatch):
@@ -172,21 +172,28 @@ def test_which_runs_resume(tmp_path, batch_dir, monkeypatch):
             (d / "report.json").write_text(json.dumps({"stopped": stopped}))
         return d
 
+    assert loop_module.find_resumable(cfg) is None  # no run yet
     first = fake_run("20260101_000000", "interrupted")
     assert loop_module.find_resumable(cfg) == first
-    # More iterations or other workers is the same experiment; another instruction is not.
+    assert loop_module.config_changes(cfg, first) == []
+    # More iterations or other workers is not reported; another instruction is, but still resumes.
     more = cfg.model_copy(deep=True)
     more.loop.iterations = 9
     more.execution.workers = 2
-    assert loop_module.find_resumable(more) == first
+    assert loop_module.find_resumable(more) == first and loop_module.config_changes(more, first) == []
     other = cfg.model_copy(deep=True)
     other.instruction = "something else"
-    assert loop_module.find_resumable(other) is None
-    # A newer finished run of the same experiment means nothing to resume.
-    fake_run("20260102_000000", "iterations")
-    assert loop_module.find_resumable(cfg) is None
-    # A run killed before it wrote any report resumes.
-    killed = fake_run("20260103_000000", None)
+    assert loop_module.find_resumable(other) == first
+    assert loop_module.config_changes(other, first) == ["instruction"]
+    # The latest run resumes whatever it stopped on: an agent error, a finished run, a killed one.
+    errored = fake_run("20260102_000000", "agent_error")
+    assert loop_module.find_resumable(cfg) == errored
+    finished = fake_run("20260103_000000", "iterations")
+    assert loop_module.find_resumable(cfg) == finished
+    killed = fake_run("20260104_000000", None)
+    assert loop_module.find_resumable(cfg) == killed
+    # A directory with no config.yaml is not a run.
+    (root / "20260105_000000").mkdir()
     assert loop_module.find_resumable(cfg) == killed
 
 

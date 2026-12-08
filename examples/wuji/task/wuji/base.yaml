@@ -19,6 +19,12 @@ goal:
     orientation: start
     yaw_deg: [180, 180]                 # turned half a turn about world z
 tolerance: {position_m: 0.02, angle_rad: 0.1}
+# Object pose measurement noise, one level drawn per episode. The branch has no
+# Wuji levels yet: block_ramp's, position scaled by the cube's size (0.04 m vs 0.08 m).
+pose_noise:
+  none: null
+  low: {position_std: 0.001, orientation_std_deg: 2.0}
+  high: {position_std: 0.0025, orientation_std_deg: 4.0}
 defaults: ../../../../controllers/build/tasks/wuji/defaults
 capture:
   surface_z: 0.0

@@ -102,6 +102,8 @@ def run_episode(job: dict[str, Any]) -> dict[str, Any]:
     ep_dir.mkdir(parents=True)
     trace_dir.mkdir(parents=True)
     spec = load_spec(Path(job["task_root"]), job["task"])
+    if job.get("seconds"):  # a trial (asl.drake.trial) may run for less than an episode
+        spec = spec.model_copy(update={"episode_seconds": min(spec.episode_seconds, float(job["seconds"]))})
     draw = None
     row: dict[str, Any] = {
         "schema": "robosimstudio.episode.v1", "task": job["task"], "scene": spec.server_task,
@@ -117,11 +119,12 @@ def run_episode(job: dict[str, Any]) -> dict[str, Any]:
     try:
         server = ControllerServer(spec.server_task, info=server_info(job.get("server_record"), verify=False),
                                   log=ep_dir / "server.log", timeout_s=float(job.get("call_timeout_s", 300)),
-                                  meshcat=bool(job.get("visualize")))
+                                  meshcat=bool(job.get("visualize")), c3_latency=job.get("c3_latency", "measured"))
         # Starts the document leaves out are the reference simulation's own.
         draw = spec.draw(episode_id, initial=server.call("describe").get("initial_objects"))
         row["sampled"] = {"objects": draw.objects, "mass_scale": draw.mass_scale,
-                          "friction_scale": draw.friction_scale, "goals": draw.goals}
+                          "friction_scale": draw.friction_scale, "goals": draw.goals,
+                          "pose_noise": draw.pose_noise_level, "pose_noise_std": draw.pose_noise}
         reset = draw.reset_args()
         if server.meshcat_url:
             sizes = {name: e.get("bbox") for name, e in (spec.capture.get("entities") or {}).items()}
@@ -130,7 +133,7 @@ def run_episode(job: dict[str, Any]) -> dict[str, Any]:
             reset["record_replay"] = bool(job.get("record_replay"))
             out_dir = Path(job["out"])
             viewer = register({
-                "url": server.meshcat_url, "task": job["task"], "batch": out_dir.name,
+                "url": server.meshcat_url, "task": job["task"], "batch": job.get("viewer_batch") or out_dir.name,
                 "iteration": out_dir.parent.name if out_dir.parent.name.startswith("k") else "",
                 "run": str(out_dir.parent.parent.parent.name) if out_dir.parent.name.startswith("k") else "",
                 "episode": episode_id,
@@ -139,7 +142,7 @@ def run_episode(job: dict[str, Any]) -> dict[str, Any]:
         server.call("reset", **reset)
         conn = DrakeConnector(server, spec, draw, policy_dir=Path(job["graph"]), defaults_dir=spec.defaults_dir())
         result = gap.execute(str(Path(job["graph"]).resolve()), conn, skills=[], trace_dir=str(trace_dir),
-                             checkpoints="off")
+                             checkpoints="off", inputs=job.get("inputs") or None)
         if conn.lost:
             close_kind = "object_lost"
         elif conn.time_up:
@@ -158,7 +161,7 @@ def run_episode(job: dict[str, Any]) -> dict[str, Any]:
         # The scene runs on with the last command before it is scored (not after an object fell off).
         if not conn.lost:
             server.call("sim.advance", duration=float(spec.settle_seconds))
-        state = server.call("sim.get_state")
+        state = server.call("sim.get_state", true_state=True)  # scored on the scene, not the measurement
         final = {name: obj["q"] for name, obj in state["objects"].items()}
         tape = ep_dir / "tape"
         dump: dict[str, Any] = {"dir": str(tape)}
@@ -169,6 +172,10 @@ def run_episode(job: dict[str, Any]) -> dict[str, Any]:
         metrics = _metrics(spec, draw, tape, final, t)
         metrics["c3/solves"] = conn.recorder.calls.get("c3.solve", 0)
         metrics["c3/non_finite"] = conn.recorder.c3_failures
+        latencies = [s.t_end - s.t_start for s in conn.recorder.spans if s.tool == "c3.solve"]
+        if latencies:
+            metrics["c3/latency_mean_s"] = round(float(np.mean(latencies)), 4)
+            metrics["c3/latency_max_s"] = round(float(np.max(latencies)), 4)
         metrics["tools/calls"] = sum(conn.recorder.calls.values())
         success = bool(metrics["goal"])
         steps = len(t) - 1
@@ -225,6 +232,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--keep-tape", action="store_true")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--server-record", default=None)
+    ap.add_argument("--c3-latency", default="measured",
+                    help="simulated time a C3 solve takes: measured (its wall-clock time), off, or seconds")
     ap.add_argument("--visualize", type=int, default=0,
                     help="draw this many episodes (the lowest ids) live in Meshcat; watch them with asl-watch")
     ap.add_argument("--record-replay", action="store_true",
@@ -242,7 +251,7 @@ def main(argv: list[str] | None = None) -> int:
     jobs = [{"episode_id": ep, "out": str(out), "task_root": args.task_root, "task": args.task,
              "graph": args.graph, "instruction": args.instruction, "capture": args.capture_state,
              "keep_tape": args.keep_tape, "server_record": args.server_record, "worker": i % max(1, args.workers),
-             "visualize": i < args.visualize, "record_replay": args.record_replay}
+             "visualize": i < args.visualize, "record_replay": args.record_replay, "c3_latency": args.c3_latency}
             for i, ep in enumerate(ids)]
     rows: list[dict[str, Any]] = []
     workers = max(1, min(args.workers, len(jobs)))

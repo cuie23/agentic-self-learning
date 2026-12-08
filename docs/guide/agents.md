@@ -82,7 +82,7 @@ settings would still apply; the loop does not override those.
 A call the CLI reports as an error ends the run instead of counting as a
 turn: a usage-limit refusal stops it as `usage_limit`, which the same
 command resumes once the limit has reset; any other error stops it as
-`agent_error`. A call that only ran out of turns (`agent.max_turns`) is an
+`agent_error`, which the same command also resumes. A call that only ran out of turns (`agent.max_turns`) is an
 ordinary turn: the agent may have edited the policy. If the run itself is
 killed, the CLI call (and every batch process) is stopped with it on Linux, so
 nothing keeps using the account.

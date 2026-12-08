@@ -1,6 +1,13 @@
+# uv run asl-run --config examples/wuji/config.yaml
+# uv run asl-run --config examples/wuji/configs/no_skill.yaml
+# uv run asl-watch --open
+
 # Settings of the hand's C3 controller around a solve: pass to c3.solve as
 # `controller`. Fields left out keep these values.
-position_constraints: true      # workspace_limits (c3 options) on the cube's position
+position_constraints: true      # no effect on the hand: joint-space C3 has no position limits
 velocity_constraints: true      # ee_velocity_limits (c3 options), within the joints' own velocity limits
 joint_limit_constraints: false  # the joints' position limits as C3 state constraints (the reference runs
-                                # C3 without them; the joint PD clamps the plan to the limits)
+                                # C3 without them)
+cube_max_dx: 0.02               # keep the cube centre within this (m) of the palm centreline (world x = 0);
+                                # if it is already farther out, only further outward motion is stopped;
+                                # negative: no such constraint

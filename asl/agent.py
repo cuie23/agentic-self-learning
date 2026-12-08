@@ -62,13 +62,30 @@ Everything you need is in this directory.
 - `FEEDBACK.md`: what the last run did (absent before the first run).{extra}
 - `workflow/`: the policy. {action}
 
-The only shell command you need is `./validate.sh`. Run it exactly as written,
-from this directory, before you finish, and fix every error it reports. Do not
-run the simulator, install anything, or edit anything outside `workflow/`.
+{shell}
 To retire a script, stop referencing it from `workflow.json`.
 
 {closing}
 """
+
+SHELL_PLAIN = """The only shell command you need is `./validate.sh`. Run it exactly as written,
+from this directory, before you finish, and fix every error it reports. Do not
+run the simulator, install anything, or edit anything outside `workflow/`."""
+
+SHELL_TRIALS = """You have two shell commands; run them exactly as written, from this directory.
+
+- `./validate.sh` checks the policy. Run it before you finish and fix every error it reports.
+- `./try.sh <subgraph> [<subgraph> ...] [--inputs JSON] [--episode N] [--seconds S]` runs the named
+  subgraphs of `workflow/` (top-level node names or subgraph names), alone and in that order, in the
+  simulator, and prints what happened: the same account `FEEDBACK.md` gives, for that one episode, plus
+  the subgraph's exit, any error with its traceback, C3 solve statistics, and what your scripts print.
+  Each input comes from `--inputs` (a JSON object, or `@file` in this directory), else from an earlier
+  subgraph in the same command. Trials run on trial episodes (`--episode`, by default a new one each
+  time), drawn like the training episodes but never one of them, for at most {seconds} of simulated
+  time. Use them to get a feel for a controller and find working parameters before the training batch
+  runs the whole policy. You have {trials} trials this round; one runs at a time.
+
+Do not run the simulator any other way, install anything, or edit anything outside `workflow/`."""
 
 CLOSING_PLAIN = "When the check is clean, stop and say in a few sentences what you changed and why."
 CLOSING_DIAGNOSIS = (
@@ -151,8 +168,8 @@ class UsageLimitError(AgentError):
 
 
 USAGE_LIMIT = re.compile(
-    r"usage limit|limit reached|hit your (usage )?limit|rate[ _-]?limit|out of (extra )?usage|quota|"
-    r"resets? (at|in) |try again (later|at|in)",
+    r"usage limit|limit reached|hit your [\w -]{0,30}limit|rate[ _-]?limit|out of (extra )?usage|quota|"
+    r"(session|weekly|daily|hourly|\d+-hour) limit|resets? (at |in )?\d|try again (later|at|in)",
     re.IGNORECASE,
 )
 """How the CLI words a refusal for an exhausted plan (or a throttled key)."""
@@ -291,7 +308,7 @@ class Agent:
             extra += "\n- `frames/`: the stills `FEEDBACK.md` cites. Open them."
         closing = CLOSING_DIAGNOSIS if self.cfg.agent.diagnosis else CLOSING_PLAIN
         (ws / "INSTRUCTIONS.md").write_text(
-            instructions.rstrip() + MECHANICS.format(action=action, extra=extra, closing=closing)
+            instructions.rstrip() + MECHANICS.format(action=action, extra=extra, closing=closing, shell=self._shell())
         )
         shutil.copyfile(PROMPTS / "workflow_format.md", ws / "WORKFLOW_FORMAT.md")
         (ws / "TOOLS.md").write_text(tools_markdown(self.cfg.tools))
@@ -310,14 +327,64 @@ class Agent:
         )
         (ws / "check.json").write_text(json.dumps(self.check_options(), indent=2) + "\n")
         validate.chmod(0o755)
+        trial = ws / "try.sh"
+        trial.unlink(missing_ok=True)
+        if self.trials_enabled():
+            strip = " ".join(f"-u {name}" for name in CREDENTIAL_VARIABLES)
+            trial.write_text(
+                "#!/usr/bin/env bash\n"
+                f'exec env {strip} PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="{package}" "{sys.executable}" '
+                f'-P -m asl.drake.trial --settings "{self.trial_settings_path()}" "$@"\n'
+            )
+            trial.chmod(0o755)
         deny = [
             f"{tool}({_pattern(p)})" for p in self.off_limits() for tool in ("Read", "Grep", "Glob", "Edit", "Write")
         ]
         # The check and the rules themselves are not the session's to rewrite, nor is the read-only material.
-        fixed = [validate, ws / "check.json", ws / ".claude", *self.read_only()]
+        fixed = [validate, trial, ws / "check.json", ws / ".claude", *self.read_only()]
         deny += [f"{tool}({_pattern(p)})" for p in fixed for tool in ("Edit", "Write")]
         (ws / ".claude").mkdir(exist_ok=True)
         (ws / ".claude" / "settings.json").write_text(json.dumps({"permissions": {"deny": deny}}, indent=2) + "\n")
+
+    # ------------------------------------------------------------ trials
+    def trials_enabled(self) -> bool:
+        return bool(self.cfg.agent.trials) and self.cfg.execution.backend == "drake"
+
+    def trial_settings_path(self) -> Path:
+        """Where ``./try.sh`` reads its settings: the run directory, out of the session's reach."""
+        return (self.run_dir / "trial_settings.json").resolve()
+
+    def _shell(self) -> str:
+        if not self.trials_enabled():
+            return SHELL_PLAIN
+        seconds = self.cfg.agent.trial_seconds
+        if not seconds:
+            from .drake.spec import load_spec
+
+            seconds = load_spec(Path(self.cfg.task_root), self.cfg.task).episode_seconds
+        return SHELL_TRIALS.format(trials=self.cfg.agent.trials, seconds=f"{seconds:g} s")
+
+    def _write_trial_settings(self, out_dir: Path) -> None:
+        """Point ``./try.sh`` at this round: its budget, and where its trials are kept."""
+        if not self.trials_enabled():
+            return
+        cfg = self.cfg
+        settings = {
+            "out": str((Path(out_dir) / "trials").resolve()),
+            "max_trials": int(cfg.agent.trials),
+            "max_seconds": float(cfg.agent.trial_seconds),
+            "workflow": str((self.workspace / "workflow").resolve()),
+            "tools": str(Path(cfg.tools).resolve()),
+            "check_options": self.check_options(),
+            "task_root": str(Path(cfg.task_root).resolve()),
+            "task": cfg.task,
+            "instruction": cfg.instruction,
+            "feedback": cfg.feedback.model_dump(mode="json"),
+            "server_record": str(cfg.execution.server_record) if cfg.execution.server_record else None,
+            "c3_latency": str(cfg.execution.c3_latency),
+            "visualize": bool(cfg.execution.visualize),
+        }
+        self.trial_settings_path().write_text(json.dumps(settings, indent=2) + "\n")
 
     def _save_state(self, **extra: object) -> None:
         state = {"session_id": self.session_id, "reported_usd": self.reported_usd, "workspace": str(self.workspace)}
@@ -336,6 +403,7 @@ class Agent:
         out_dir = Path(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         agent = self.cfg.agent
+        self._write_trial_settings(out_dir)
         before = digest(self.workspace / "workflow")
         if self.session_id:
             session_args, prompt = ["--resume", self.session_id], RESUME_PROMPT
@@ -352,7 +420,7 @@ class Agent:
             "--max-turns",
             str(int(agent.max_turns)),
             "--allowedTools",
-            agent.allowed_tools,
+            agent.allowed_tools + (",Bash(./try.sh:*)" if self.trials_enabled() else ""),
         ]
         if agent.model:
             cmd += ["--model", agent.model]

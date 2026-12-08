@@ -1,3 +1,7 @@
+# uv run asl-run --config examples/block_ramp/config.yaml
+# uv run asl-run --config examples/block_ramp/configs/no_skill.yaml
+# uv run asl-watch --open
+
 # Self-learning on block_ramp, in Drake. Build the controller server first
 # (controllers/README.md), then from the repository root:
 #   uv run asl-run --config examples/block_ramp/config.yaml
@@ -27,8 +31,9 @@ skills: {path: ../../skill_library, mode: full}
 agent:
   kind: claude_code
   model: claude-opus-5-5
-  max_turns: 80
+  max_turns: 120     # room for the trials below
   diagnosis: true
+  trials: 20          # ./try.sh: run subgraphs alone in Drake while writing (per agent round)
 
 feedback:
   form: [state, relations]
@@ -36,7 +41,7 @@ feedback:
   granularity: semantic
 
 loop:
-  iterations: 6
+  iterations: 200
   eval_every: 2
   perfect_streak: 2
   max_usd: 25.0

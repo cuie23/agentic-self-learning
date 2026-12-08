@@ -16,6 +16,19 @@ Every episode moves the jack's start by up to 1 cm in x and y and turns it
 by up to 10° about z, and scales the jack's mass and friction by factors
 between 0.85 and 1.15.
 
+The jack's pose is measured with noise, as from a camera. Each episode has one
+of three levels, and nothing tells the policy which: none; low, with a standard
+deviation of 1.3 mm on each of x, y and z and 2° on each of roll, pitch and yaw;
+or high, with 3.3 mm and 4°. The noise is Gaussian and drawn independently at each
+moment of simulated time. Every pose a tool returns for the jack is a
+measurement: in `sim.get_state` (`objects`, `q`, `lcs_state`), in
+`sim.get_object_pose`, and in the replies of `sim.advance` and `osc.track`.
+`lcs.make` also linearizes about the measured pose. `scene.signed_distance`
+measures to the measured pose too. Velocities and the robot's own state are
+exact, and the simulation and scoring use the true pose. No tool reports
+contacts: the contact pairs exist only inside `lcs.make`, which resolves them
+from the measured state to build the LCS.
+
 ## The robot
 
 A TriFinger: three fingers, each ending in a fingertip sphere of radius

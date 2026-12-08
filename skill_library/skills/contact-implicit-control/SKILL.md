@@ -32,8 +32,8 @@ control step; a script node repeats them.
    `0 <= λ[k] ⊥ E x[k] + F λ[k] + H u[k] + c >= 0` (a contact force is
    nonzero only when its gap closes). Each contact group is first resolved
    to its closest candidate pairs, as many per group as
-   `resolve_contacts_to_lists` says; the result lists those pairs, their
-   current signed distances and normals. Contacts outside these pairs do not
+   `resolve_contacts_to_lists` says, at the measured state (the pairs are
+   internal to the LCS and not reported). Contacts outside these pairs do not
    exist for the plan.
 2. **`c3.solve(lcs_id, params, target)`: plan.** C3 minimizes the
    deviation from the target over `N` knots, `dt` apart, subject to the LCS,
@@ -42,7 +42,13 @@ control step; a script node repeats them.
    objects' poses plus a target for the robot (`end_effector`, `fingertips`
    or `joints`, task-dependent). The result is a `plan_id`, the planned
    robot coordinates per knot (`actor_plan`), the predicted object pose at
-   the end of the horizon, and the peak planned force per contact pair.
+   the end of the horizon, and the peak planned force per contact group.
+   The solve takes time, as on the robot: the simulation runs on while C3
+   solves (the robot tracking the previous plan), and `c3.solve` returns
+   when the plan is ready, at time `t`, `latency_s` after the state the LCS
+   was made from. The plan is timed accordingly; with
+   `use_predicted_x0_c3`, `lcs.make` starts it from where the previous plan
+   puts the robot when the new one begins (`predicted_x0`).
 3. **`osc.track(plan_id, duration)`: execute.** The OSC tracks the plan's
    robot positions (and its planned forces or torques as feedforward) at
    1 kHz, in simulation time, for `duration` seconds.
@@ -55,9 +61,10 @@ loop until the objects reach it, progress stops, C3 fails, or the node's
 time runs out, and returns which. Copy it into `workflow/scripts/` and adapt
 its stopping logic to the stage it runs in.
 
-A good replanning interval is one to three knots (`duration` of about
-`dt` to `3 dt`): long enough that the OSC follows the plan, short enough
-that the linearization stays near the state.
+Since a solve already takes simulated time, replan as soon as each plan is
+ready (`osc.track` with a `duration` of 0 hands the plan over); a longer
+`duration` executes more of each plan open-loop. Slow solves mean coarse
+replanning: a solve's time is part of how the controller behaves.
 
 ## What the parameters do
 
@@ -98,6 +105,11 @@ and slack with the next knot's state; give them as a full `A` row.
 The OSC file sets the tracking gains. The defaults are the reference's
 tuned values; change one thing at a time and watch its effect in the
 feedback.
+
+When the workspace has `./try.sh`, run the subgraph that holds this loop on
+its own, with the parameters you are tuning, before the training batch.
+Have the loop's script print what you want to watch (per solve, for
+example, the object's error and the predicted error at the horizon).
 
 ## Limitations of C3
 

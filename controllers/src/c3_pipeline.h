@@ -50,6 +50,9 @@ struct ActorSpec {
   std::vector<std::string> base_names;  ///< The objects' body names.
   std::vector<int> one_contact_per_object_geometry_groups;
   std::vector<int> one_contact_per_body_pair_groups;
+  /// For those groups: count a body as another when choosing one contact per body pair
+  /// (LLMC3Controller::set_contact_resolution_body_alias).
+  std::map<drake::multibody::BodyIndex, drake::multibody::BodyIndex> contact_resolution_body_alias;
   bool remove_actor_gravity_from_force_target = false;
   int acceleration_cost_num_v = -1;  ///< -1: the whole velocity block.
   bool measurement_clock = false;
@@ -84,7 +87,34 @@ struct LcsResult {
   c3::LCSFactoryOptions factory_options;
   int n_lambda = 0;
   json contacts;  ///< Per resolved pair: group, geometries, bodies, distance, normal.
+  double t0 = 0;      ///< Simulated time of the state it was made from (the plan's measurement clock).
+  double make_s = 0;  ///< Wall-clock seconds the linearization took (part of the solve's latency).
 };
+
+/// What LLMC3Controller carries from one solve to the next to account for the
+/// time a solve takes: the filtered solve time, and the previous plan's state
+/// at the moment its successor will start (for use_predicted_x0_c3).
+struct PlanPrediction {
+  double filtered_solve_time = 0;
+  Eigen::VectorXd x_pred_curr_plan;       ///< Empty until there is a plan.
+  Eigen::VectorXd x_pred_from_last_loop;
+  double planned_at = -1;                 ///< Simulated time of that plan's measurement.
+  void Clear() { *this = PlanPrediction(); }
+};
+
+/// LLMC3Controller::ResolvePredictedEEState (and ClampEndEffectorAcceleration):
+/// the planning state with each actor block moved toward the previous plan's
+/// prediction, within nominal_ee_accel of the measurement over the filtered solve time.
+Eigen::VectorXd PredictPlanStart(const LcsModel& model, const SamplingC3Options& options,
+                                 const Eigen::VectorXd& x_measured, PlanPrediction* prediction);
+
+/// The part of LLMC3Controller::UpdateC3ExecutionTrajectory that sets x_pred_curr_plan_.
+void RecordPlan(const LcsModel& model, const struct C3Result& result, double planned_at,
+                PlanPrediction* prediction);
+
+/// The filtered solve time after a solve that took `elapsed` seconds (ComputePlan's end).
+void UpdateSolveTime(const LcsModel& model, const SamplingC3Options& options, double elapsed,
+                     PlanPrediction* prediction);
 
 struct LinearConstraint {
   std::string name;

@@ -7,9 +7,10 @@ format :mod:`asl.feedback.capture` reads, so every feedback condition works on
 a Drake batch. A capture "step" is one tape record. A "shape" is a body: each
 body's collision geometry counts as one shape, numbered by its body index.
 
-Consecutive spans of the same tool from the same graph node are merged into
-one: a receding-horizon loop calls ``osc.track`` every few hundredths of a
-second, and the feedback reads that loop as one motion of its node.
+Consecutive spans from the same graph node are merged into one: a
+receding-horizon loop calls ``c3.solve`` and ``osc.track`` every few
+hundredths of a second, and the feedback reads that loop as one motion of its
+node.
 """
 
 from __future__ import annotations
@@ -37,13 +38,17 @@ class CaptureConfig(dict):
 
 
 def _merge(spans: list[Span]) -> list[Span]:
+    """Consecutive spans of one node become one; its tools are listed (``c3.solve+osc.track``)."""
     merged: list[Span] = []
     for span in spans:
         last = merged[-1] if merged else None
-        if (last is not None and last.tool == span.tool and last.node == span.node
+        if (last is not None and last.node == span.node
                 and last.status == "ok" and span.status == "ok" and abs(span.t_start - last.t_end) < 1e-6):
             last.t_end, last.wall_end = span.t_end, span.wall_end
-            last.result, last.calls = span.result, last.calls + 1
+            last.result = span.result or last.result
+            last.calls += 1
+            tools = set(last.tool.split("+")) | {span.tool}
+            last.tool = "+".join(sorted(tools))
             continue
         merged.append(Span(**{**span.__dict__}))
     return merged

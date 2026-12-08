@@ -19,14 +19,15 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="asl-run",
         description="Run the self-learning loop on one task. Rerunning the same experiment after Ctrl+C, "
-        "a crash or the agent's usage limit resumes its latest run from the last finished iteration.",
+        "a crash, an agent error or the agent's usage limit resumes its latest run from the last finished "
+        "iteration; --fresh starts a new one.",
     )
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="override a config value")
     parser.add_argument("--run-dir", type=Path, default=None, help="this run directory (resumed if it holds a run)")
-    parser.add_argument("--fresh", action="store_true", help="start a new run even if an unfinished one exists")
+    parser.add_argument("--fresh", action="store_true", help="start a new run instead of resuming the latest one")
     args = parser.parse_args(argv)
-    from .loop import Loop, RunInUse, find_resumable
+    from .loop import Loop, RunInUse, config_changes, find_resumable
 
     cfg = load_config(args.config, args.set)
     run_dir = args.run_dir
@@ -37,6 +38,10 @@ def main(argv: list[str] | None = None) -> int:
         resume = run_dir is not None
     if resume:
         print(f"[asl] resuming {run_dir} (start a new run instead with --fresh)", flush=True)
+        changed = config_changes(cfg, Path(run_dir))
+        if changed:
+            print(f"[asl] note: the config differs from the one this run started with in: {', '.join(changed)}; "
+                  "the current config is used from here on", flush=True)
     try:
         loop = Loop(cfg, run_dir=run_dir, resume=resume)
     except RunInUse as exc:

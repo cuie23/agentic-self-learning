@@ -77,6 +77,17 @@ class AgentConfig(BaseModel):
     """``claude_code`` only: what the session may use. File work needs no shell; the one command is the validator.
     Claude Code also runs read-only shell commands (``ls``, ``cat``, ``grep``, ...) without asking."""
     timeout_s: float = 7200.0
+    trials: int = Field(default=0, ge=0)
+    """Drake backend, ``claude_code`` only: how many times per round the session may run part of its
+    policy in the simulator with ``./try.sh`` (named subgraphs, alone, on a trial episode that is
+    neither a training nor a held-out one) before the training batch. 0 offers no ``./try.sh``.
+    Each trial is kept under the round's ``trials/``."""
+    trial_seconds: float = Field(default=0.0, ge=0.0)
+    """Cap on one trial's simulated seconds; 0 means the task's episode length."""
+    encourage_c3: bool = False
+    """Drake backend only: add a paragraph to every round's brief asking the agent to plan the
+    contact-rich part of the task with C3 (``lcs.make`` and ``c3.solve``) instead of the OSC alone
+    (``asl/prompts/encourage_c3.md``)."""
     diagnosis: bool = False
     """End each round's summary with ``Diagnosis:`` (what the agent thinks went wrong and must change)
     and ``Change:`` (what it changed), for the training log (``asl-log``)."""
@@ -172,6 +183,19 @@ class ExecutionConfig(BaseModel):
     """``drake`` only: episodes run in parallel, one server process each."""
     server_record: Path | None = None
     """``drake`` only: the controller server's build record; defaults to ``controllers/build/server.json``."""
+    c3_latency: str = "measured"
+    """``drake`` only: how long a C3 solve takes in simulated time. ``measured`` (the default, as
+    dairlib's controller runs on the robot): the linearization's and the solve's wall-clock time,
+    during which the simulation runs on with the previous target, and plans are timed with the
+    filtered solve time (and, with ``use_predicted_x0_c3``, start from the predicted state).
+    ``off``: the simulation waits for every solve. A number: that many seconds per solve
+    (reproducible across machines)."""
+    @field_validator("c3_latency", mode="before")
+    @classmethod
+    def _seconds_as_text(cls, v: object) -> object:
+        """``c3_latency: 0.05`` in YAML (or ``--set``) reads as a number."""
+        return str(v) if isinstance(v, int | float) and not isinstance(v, bool) else v
+
     visualize: int = 0
     """``drake`` only: draw this many episodes of every batch (the lowest ids) live in Meshcat,
     Drake's browser viewer, with the goal pose marked; ``asl-watch`` shows them side by side."""
@@ -255,10 +279,26 @@ class Config(BaseModel):
         """A single episode id written bare (``train_episodes: 3``) reads as a number."""
         return str(v) if isinstance(v, int) and not isinstance(v, bool) else v
 
+    @field_validator("execution")
+    @classmethod
+    def _latency(cls, ex: ExecutionConfig) -> ExecutionConfig:
+        if ex.c3_latency not in ("measured", "off"):
+            try:
+                value = float(ex.c3_latency)
+            except ValueError as exc:
+                raise ValueError("execution.c3_latency is 'measured', 'off' or a number of seconds") from exc
+            if not 0 <= value < 1:
+                raise ValueError("execution.c3_latency seconds must be in [0, 1)")
+        return ex
+
     @model_validator(mode="after")
     def _backend_conditions(self) -> Config:
         if self.execution.backend == "drake" and "visual" in self.feedback.form:
             raise ValueError("the drake backend records no video: drop 'visual' from feedback.form")
+        if self.agent.trials and (self.execution.backend != "drake" or self.agent.kind != "claude_code"):
+            raise ValueError("agent.trials (./try.sh) needs execution.backend: drake and agent.kind: claude_code")
+        if self.agent.encourage_c3 and self.execution.backend != "drake":
+            raise ValueError("agent.encourage_c3 needs execution.backend: drake (the C3 tools)")
         return self
 
     def rss(self) -> Path:

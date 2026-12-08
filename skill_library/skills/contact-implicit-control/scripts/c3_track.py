@@ -7,7 +7,9 @@ Inputs
     osc_params  the OSC file ("" keeps the controller's current one)
     controller  the C3 controller file ("" for the task's defaults)
     duration    simulated seconds this node may spend
-    replan_dt   simulated seconds of each plan to execute before replanning
+    replan_dt   extra simulated seconds of each plan to execute before replanning. The solve itself
+                takes time (the simulation runs on while C3 solves, the robot tracking the previous
+                plan), so 0 replans as soon as each plan is ready, as the reference controller does
     tolerance_m, tolerance_rad   when the objects count as there
     stall_s, stall_progress      give up after stall_s seconds with less than
                                  stall_progress of improvement in the error
@@ -51,7 +53,7 @@ def _errors(state, target):
 
 
 def run(ctx: NodeContext, target: dict, params: str, osc_params: str = "", controller: str = "",
-        duration: float = 5.0, replan_dt: float = 0.05, tolerance_m: float = 0.02,
+        duration: float = 5.0, replan_dt: float = 0.0, tolerance_m: float = 0.02,
         tolerance_rad: float = 0.1, stall_s: float = 1.5, stall_progress: float = 0.003,
         max_failures: int = 3) -> Output:
     state = ctx.tool("sim.get_state")
@@ -87,7 +89,11 @@ def run(ctx: NodeContext, target: dict, params: str, osc_params: str = "", contr
             state = ctx.tool("sim.advance", duration=min(replan_dt, t_end - state["t"]))
             continue
         failures = 0
-        step = min(replan_dt, t_end - state["t"])
+        before = state["t"]
+        # Hand the plan to the OSC; it already runs from the moment the solve finished.
+        step = max(0.0, min(replan_dt, t_end - plan["t"]))
+        if plan["t"] <= before + 1e-9:  # a solve that took no simulated time: let one knot pass
+            step = max(step, plan["dt"])
         if osc_params:
             state = ctx.tool("osc.track", plan_id=plan["plan_id"], duration=step, params=osc_params)
         else:

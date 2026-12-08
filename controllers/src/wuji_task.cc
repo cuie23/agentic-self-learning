@@ -6,17 +6,16 @@
 // Configured as examples/wuji/wuji_LLM_sim.pmd runs the reference:
 //   wuji_sim --hand=right --yaw_mpc --tip_standoff=0.005 --grasp=shelf_user_yaw0
 //            --cube_drop_height=0.002
-//   wuji_osc_controller --yaw_grasp --grasp=shelf_user_yaw0 --joint_pd
+//   wuji_osc_controller --yaw_grasp --grasp=shelf_user_yaw0
 //            --torque_feedforward --force_tracking=false --controller_frequency=1000
 //   wuji_LLM_c3_controller --yaw_grasp --grasp=shelf_user_yaw0 --lcs_palm=tiles
-//            --joint_contact_spheres --joint_contact_links=proximal_abd,distal
-//            --joint_thumb_contact_links=middle,distal
 //            --osqp_settings_file=examples/wuji/parameters/osqp_options_joint_c3.yaml
+//            (and its defaults --lcs_cube_palm=mesh --cube_max_dx=0.02)
 // The simulation is wuji_sim.cc's plant (friction 0.4, hydroelastic palm and
-// cube); the OSC is wuji::WujiControl in C3 tracking mode with joint PD and
-// torque feedforward, stepped in lockstep; the planning model is
-// WujiC3Controller's (the articulated hand with fitted contact spheres, the
-// palm tiles, the cube).
+// filleted cube); the OSC is wuji::WujiControl in C3 tracking mode (the joint
+// OSC QP, torque feedforward), stepped in lockstep; the planning model is
+// WujiC3Controller's (the articulated hand's URDF link meshes, the palm
+// tiles, the cube's collision mesh).
 #include <cmath>
 #include <filesystem>
 #include <stdexcept>
@@ -50,9 +49,8 @@ wj::Settings MakeSettings() {
   s.initial_q = wj::StandoffPosture(s, spheres, kTipStandoff);
   wj::UseGrasp(kGrasp, &s);
   s.lcs_palm = "tiles";
-  s.joint_contact_spheres = true;
-  s.joint_contact_links = "proximal_abd,distal";
-  s.joint_thumb_contact_links = "middle,distal";
+  s.lcs_cube_palm = "mesh";
+  s.lcs_cube_edge_spheres = true;
   s.controller.osqp_settings_file = "examples/wuji/parameters/osqp_options_joint_c3.yaml";
   s.controller.goal_params.fixed_target_positions.at(0) = s.initial_cube.tail<3>();
   s.osc.controller_frequency = 1000;
@@ -74,13 +72,11 @@ class WujiTask final : public TaskBase {
 
   json Describe() override {
     if (!sim_) Reset(json::object());
+    // The contact groups by name and size only: their pairs exist for building the LCS.
     json groups = json::array();
-    const auto& inspector = SceneInspector(*lcs_.plant, *lcs_.context);
     for (size_t g = 0; g < lcs_.contact_groups.size(); ++g) {
-      json pairs = json::array();
-      for (const auto& p : lcs_.contact_groups[g])
-        pairs.push_back({inspector.GetName(p.first()), inspector.GetName(p.second())});
-      groups.push_back({{"name", lcs_.group_names[g]}, {"candidates", pairs}});
+      groups.push_back({{"name", lcs_.group_names[g]},
+                        {"candidate_pairs", static_cast<int>(lcs_.contact_groups[g].size())}});
     }
     auto& plant = *sim_->plant;
     return {{"task", "wuji"},
@@ -187,9 +183,7 @@ class WujiTask final : public TaskBase {
   json LcsMake(const json& args) override {
     RequireSim();
     const auto options = Options(args.at("params").get<std::string>());
-    const VectorXd x = args.contains("state") ? VectorFromJson(args["state"], lcs_.n_x, "state") : LcsState();
-    const bool pose = PhaseFromArgs(args);
-    return StoreLcs(MakeLcs(&lcs_, x, options, pose), pose ? "pose" : "position");
+    return MakeLcsTool(options, args);
   }
 
   json C3Solve(const json& args) override {
@@ -198,6 +192,7 @@ class WujiTask final : public TaskBase {
     const auto options = Options(args.at("params").get<std::string>());
     C3ControllerSettings ctl;
     ctl.joint_limit_constraints = false;  // the reference runs C3 with --c3_joint_limits=false
+    ctl.cube_max_dx = 0.02;               // wuji_LLM_c3_controller --cube_max_dx's default
     if (args.contains("controller"))
       ctl = LoadControllerSettings(args["controller"].get<std::string>(), ctl);
     const json& t = args.at("target");
@@ -210,13 +205,17 @@ class WujiTask final : public TaskBase {
     s.velocity_constraints = ctl.velocity_constraints;
     s.joint_limit_constraints = ctl.joint_limit_constraints;
     s.acceleration_cost = options.ee_acceleration_cost.value_or(0);
-    const auto extra = ParseConstraints(lcs_, lr.n_lambda, args.value("constraints", json()));
-    auto res = SolveC3(&lcs_, lr, target, options, qp_options_, s, extra,
-                       last_inputs_.empty() ? nullptr : &last_inputs_, sim_->time());
+    auto extra = ParseConstraints(lcs_, lr.n_lambda, args.value("constraints", json()));
+    if (ctl.cube_max_dx >= 0) {
+      const auto c = wj::CubeCenterlineConstraint(ctl.cube_max_dx, lr.x0, 24);
+      extra.push_back({"cube centerline (cube_max_dx)", "state", c.row, c.lower, c.upper});
+    }
+    json timing;
+    auto res = SolveWithLatency(lr, target, options, s, extra, &timing);
     json out = SolveSummary(lr, res, target);
+    out.update(timing);
     out["plan_id"] = nullptr;
     if (res.finite) {
-      last_inputs_ = res.u_sol;
       LcmTrajectory traj;
       Add(&traj, "joint_position_target", res.actor_positions, res.timestamps);
       Add(&traj, "joint_velocity_target", res.actor_velocities, res.timestamps);
@@ -250,6 +249,7 @@ class WujiTask final : public TaskBase {
       root->SetTimeStateAndParametersFrom(sim_->simulator->get_context());
       auto& pc = sim_->diagram->GetMutableSubsystemContext(plant, root.get());
       plant.SetPositions(&pc, hand_, q);
+      for (const auto& [instance, pose] : MeasuredPoses()) plant.SetPositions(&pc, instance, pose);
       const auto& query = plant.get_geometry_query_input_port().Eval<drake::geometry::QueryObject<double>>(pc);
       const auto& inspector = query.inspector();
       const auto cube_geoms = plant.GetCollisionGeometriesForBody(plant.GetBodyByName("cube", cube_));
@@ -270,7 +270,7 @@ class WujiTask final : public TaskBase {
       return {{"links_to_cube", links}, {"closest", closest}};
     }
     const std::string wrist = settings_.hand.substr(0, 1) + "_wrist";
-    return sim_->DistancesToPoint(Vec3FromJson(args.at("point"), "point"), {"cube", wrist});
+    return sim_->DistancesToPoint(Vec3FromJson(args.at("point"), "point"), {"cube", wrist}, MeasuredPoses());
   }
 
   json ValidateParams(const std::string& kind, const std::string& path) override {
@@ -296,6 +296,13 @@ class WujiTask final : public TaskBase {
     }
     throw std::invalid_argument("unknown parameter kind " + kind);
   }
+
+ protected:
+  void Simulate(double duration) override { Run(duration); }
+  Eigen::VectorXd MeasuredLcsState() const override { return LcsState(); }
+  std::vector<ModelInstanceIndex> ObjectInstances() const override { return {cube_}; }
+  std::vector<std::string> ObjectNames() const override { return {"cube"}; }
+  double ControlLoopDelay() const override { return settings_.controller.control_loop_delay_ms / 1000.0; }
 
  private:
   /// The cube's start: the grasp's cube pose, dropped from 2 mm (wuji_sim.cc --cube_drop_height).
@@ -328,10 +335,11 @@ class WujiTask final : public TaskBase {
         drake::geometry::AddRigidHydroelasticProperties(&props);
       } else {
         const auto& shape = inspector.GetShape(id);
-        const auto* box = dynamic_cast<const drake::geometry::Box*>(&shape);
+        // The filleted cube is a Convex (cube.sdf); the sphere object a Sphere.
+        const auto* convex = dynamic_cast<const drake::geometry::Convex*>(&shape);
         const auto* ball = dynamic_cast<const drake::geometry::Sphere*>(&shape);
-        if (!box && !ball) throw std::logic_error("unexpected cube collision shape");
-        drake::geometry::AddCompliantHydroelasticProperties(box ? box->size().minCoeff() / 8 : ball->radius() / 4,
+        if (!convex && !ball) throw std::logic_error("unexpected cube collision shape");
+        drake::geometry::AddCompliantHydroelasticProperties(convex ? wj::kCubeSize / 8 : ball->radius() / 4,
                                                             1e6, &props);
         if (props.HasProperty("material", "hunt_crossley_dissipation"))
           props.UpdateProperty("material", "hunt_crossley_dissipation", 5.0);
@@ -351,12 +359,12 @@ class WujiTask final : public TaskBase {
   void BuildPlanningModel() {
     drake::systems::DiagramBuilder<double> builder;
     auto [plant, sg] = drake::multibody::AddMultibodyPlantSceneGraph(&builder, 0.0);
-    const auto hand = wj::AddHand(&plant, &sg, settings_.hand, "", settings_.joint_contact_spheres);
+    const auto hand = wj::AddHand(&plant, &sg, settings_.hand);
     const auto cube = drake::multibody::Parser(&plant).AddModels(settings_.controller.object_models.at(0)).at(0);
     const auto palm = wj::AddLcsPalmContacts(&plant, &sg, cube, settings_);
+    // Each finger's four URDF link meshes against the cube's collision mesh; the palm group,
+    // the cube mesh against each palm tile.
     auto pairs = wj::HandCubeContactPairs(plant, hand, cube, settings_.hand, palm);
-    wj::FilterFingerContactLinks(plant, sg, settings_.hand, settings_.joint_contact_links,
-                                 settings_.joint_thumb_contact_links, &pairs);
     plant.Finalize();
     lcs_.plant = &plant;
     lcs_.contact_groups.assign(pairs.begin(), pairs.end());
@@ -366,8 +374,17 @@ class WujiTask final : public TaskBase {
     lcs_.actor.joint_space = true;
     lcs_.actor.num_objects = 1;
     lcs_.actor.base_names = {"cube"};
-    lcs_.actor.one_contact_per_object_geometry_groups = {5};
+    // WujiC3Controller: one contact per link in each finger group, the index-pinky fingers'
+    // first two links from the palm counted as one (MergeBaseFingerLinksForContactResolution);
+    // the palm group (cube mesh against tiles) its closest pairs.
+    if (settings_.lcs_cube_palm == "spheres") lcs_.actor.one_contact_per_object_geometry_groups = {5};
     lcs_.actor.one_contact_per_body_pair_groups = {0, 1, 2, 3, 4};
+    const std::string prefix = settings_.hand.substr(0, 1) + "_";
+    for (int f = 1; f < wj::kFingers; ++f) {
+      const std::string base = prefix + wj::kFingerNames[f] + "_proximal";
+      lcs_.actor.contact_resolution_body_alias[plant.GetBodyByName(base + "_abd").index()] =
+          plant.GetBodyByName(base).index();
+    }
     lcs_.actor.measurement_clock = true;
     lcs_.diagram = builder.Build();
     lcs_.diagram_context = lcs_.diagram->CreateDefaultContext();
@@ -396,14 +413,12 @@ class WujiTask final : public TaskBase {
     wj::Settings s = settings_;
     if (!path.empty()) {
       s.osc = wj::Load<wj::OscParams>(path);
-      if (!(s.osc.controller_frequency > 0) || s.osc.joint_pd_kp.size() != 20 || s.osc.joint_pd_kd.size() != 20)
-        throw std::invalid_argument("OSC file: controller_frequency must be positive; joint_pd_kp and joint_pd_kd need 20 entries");
+      if (!(s.osc.controller_frequency > 0))
+        throw std::invalid_argument("OSC file: controller_frequency must be positive");
     }
     auto control = std::make_unique<wj::WujiControl>(s, false);
     control->SetMode(true);
     control->set_torque_feedforward(true, 0);
-    control->set_joint_pd(s.osc.joint_pd_kp, s.osc.joint_pd_kd, s.osc.joint_pd_reference_speed, 0, 0,
-                          s.osc.joint_pd_damping_limit);
     return control;
   }
 
@@ -501,7 +516,6 @@ class WujiTask final : public TaskBase {
 
   json Summary() {
     json out = GetState(json::object());
-    out["contacts"] = sim_->ContactPairs();
     out.erase("q");
     out.erase("v");
     return out;

@@ -3,6 +3,9 @@
 // and the stores for linearizations and plans the tools hand out by id.
 #pragma once
 
+#include <chrono>
+#include <cmath>
+#include <random>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -12,6 +15,7 @@
 
 #include "dairlib/lcmt_timestamped_saved_traj.hpp"
 #include "drake/common/yaml/yaml_io.h"
+#include "drake/math/roll_pitch_yaw.h"
 
 #include "src/c3_pipeline.h"
 #include "src/sim_util.h"
@@ -29,6 +33,9 @@ struct C3ControllerSettings {
   bool tilt_ee_away_from_object{false};
   double max_tilt_angle_deg{10};
   std::vector<double> tilt_ee_radius_limits{0.35, 0.65};
+  /// wuji only: keep the cube centre within this (m) of the palm centreline, world x = 0
+  /// (wuji::CubeCenterlineConstraint); negative: no such constraint.
+  double cube_max_dx{-1};
   template <typename Archive>
   void Serialize(Archive* a) {
     a->Visit(DRAKE_NVP(position_constraints));
@@ -37,6 +44,7 @@ struct C3ControllerSettings {
     a->Visit(DRAKE_NVP(tilt_ee_away_from_object));
     a->Visit(DRAKE_NVP(max_tilt_angle_deg));
     a->Visit(DRAKE_NVP(tilt_ee_radius_limits));
+    a->Visit(DRAKE_NVP(cube_max_dx));
   }
 };
 
@@ -50,6 +58,32 @@ class TaskBase : public Task {
   json Contacts(const json&) override {
     RequireSim();
     return sim_->ContactPairs();
+  }
+
+  json Measure(json state) const override {
+    if (!pose_noise_.on || !sim_) return state;
+    const auto& plant = *sim_->plant;
+    const double t = state.contains("t") ? state["t"].get<double>() : sim_->time();
+    const auto names = ObjectNames();
+    const auto instances = ObjectInstances();
+    for (size_t k = 0; k < instances.size(); ++k) {
+      const Eigen::VectorXd measured =
+          NoisyPose(plant.GetPositions(*sim_->plant_context, instances[k]), static_cast<int>(k), t);
+      if (state.contains("objects") && state["objects"].contains(names[k])) {
+        auto& o = state["objects"][names[k]];
+        o["q"] = ToJson(measured);
+        o["pose"] = PoseJson(measured.head<4>(), measured.tail<3>());
+      }
+      if (state.contains("q") && state["q"].is_array()) {
+        const int start = plant.GetUniqueFloatingBaseBodyOrThrow(instances[k]).floating_positions_start();
+        for (int i = 0; i < 7; ++i) state["q"][start + i] = measured[i];
+      }
+      if (state.contains("lcs_state") && state["lcs_state"].is_array()) {
+        const int start = lcs_.actor.n_ee + 7 * static_cast<int>(k);
+        for (int i = 0; i < 7; ++i) state["lcs_state"][start + i] = measured[i];
+      }
+    }
+    return state;
   }
 
   json DumpTape(const json& args) override {
@@ -161,7 +195,116 @@ class TaskBase : public Task {
     }
   }
 
+  /// Run the simulation on for `duration` s with the OSC's current target.
+  virtual void Simulate(double duration) = 0;
+  /// The measured planning state now.
+  virtual Eigen::VectorXd MeasuredLcsState() const = 0;
+  /// The objects, in the planning state's order (and their names in state replies).
+  virtual std::vector<drake::multibody::ModelInstanceIndex> ObjectInstances() const = 0;
+  virtual std::vector<std::string> ObjectNames() const = 0;
+
+  /// ObjectPoseNoise::Calc: position noise, then a small roll-pitch-yaw rotation composed
+  /// onto the quaternion. Independent per object and per measurement time, and the same for
+  /// repeated reads at one time (dairlib seeds by the message's utime).
+  Eigen::VectorXd NoisyPose(const Eigen::VectorXd& q7, int k, double t) const {
+    Eigen::VectorXd p = q7;
+    const Eigen::Quaterniond q(p[0], p[1], p[2], p[3]);
+    if (!pose_noise_.on || !q.coeffs().allFinite() || q.norm() < 1e-12) return p;
+    const auto stamp = static_cast<uint64_t>(std::llround(t * 1e6));
+    std::seed_seq seeds{pose_noise_.seed, static_cast<uint32_t>(k), static_cast<uint32_t>(stamp),
+                        static_cast<uint32_t>(stamp >> 32)};
+    std::mt19937 generator(seeds);
+    std::normal_distribution<double> normal(0.0, 1.0);
+    for (int i = 4; i < 7; ++i) p[i] += pose_noise_.position_std * normal(generator);
+    const double roll = pose_noise_.angle_std * normal(generator);
+    const double pitch = pose_noise_.angle_std * normal(generator);
+    const double yaw = pose_noise_.angle_std * normal(generator);
+    const Eigen::Quaterniond m =
+        (drake::math::RollPitchYawd(roll, pitch, yaw).ToQuaternion() * q.normalized()).normalized();
+    p[0] = m.w(); p[1] = m.x(); p[2] = m.y(); p[3] = m.z();
+    return p;
+  }
+
+  /// Each object at its measured pose (with this episode's noise), for queries on the scene.
+  SimCore::InstancePoses MeasuredPoses() const {
+    SimCore::InstancePoses out;
+    const auto instances = ObjectInstances();
+    for (size_t k = 0; k < instances.size(); ++k) {
+      out.emplace_back(instances[k], NoisyPose(sim_->plant->GetPositions(*sim_->plant_context, instances[k]),
+                                               static_cast<int>(k), sim_->time()));
+    }
+    return out;
+  }
+
+  /// MeasuredLcsState as the controller receives it: object poses with the measurement noise.
+  Eigen::VectorXd NoisyLcsState() const {
+    Eigen::VectorXd x = MeasuredLcsState();
+    if (!pose_noise_.on) return x;
+    const auto instances = ObjectInstances();
+    for (size_t k = 0; k < instances.size(); ++k) {
+      const int start = lcs_.actor.n_ee + 7 * static_cast<int>(k);
+      x.segment<7>(start) = NoisyPose(x.segment<7>(start), static_cast<int>(k), sim_->time());
+    }
+    return x;
+  }
+  /// The reference controller's control_loop_delay_ms, in seconds (added to every solve's latency).
+  virtual double ControlLoopDelay() const { return 0; }
+
+  /// lcs.make: from the measurement, or (use_predicted_x0_c3) the previous plan's prediction of
+  /// where the actor will be when this plan starts; timed, for the solve's latency.
+  json MakeLcsTool(const SamplingC3Options& options, const json& args) {
+    const bool pose = PhaseFromArgs(args);
+    Eigen::VectorXd x;
+    bool predicted = false;
+    if (args.contains("state")) {
+      x = VectorFromJson(args["state"], lcs_.n_x, "state");
+    } else {
+      x = NoisyLcsState();
+      // A plan that is stale (tracked long ago) predicts nothing about the next one.
+      const bool fresh = prediction_.planned_at >= 0 && sim_->time() - prediction_.planned_at < 0.5;
+      if (latency_mode_ != "off" && options.use_predicted_x0_c3 && fresh) {
+        x = PredictPlanStart(lcs_, options, x, &prediction_);
+        predicted = true;
+      }
+    }
+    const double t0 = sim_->time();
+    const auto start = std::chrono::steady_clock::now();
+    auto result = MakeLcs(&lcs_, x, options, pose);
+    result.make_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    result.t0 = t0;
+    json out = StoreLcs(std::move(result), pose ? "pose" : "position");
+    out["predicted_x0"] = predicted;
+    return out;
+  }
+
+  /// c3.solve, as the robot runs it: the solve takes its time (lcs.make's and its own, measured,
+  /// or fixed), during which the simulation runs on with the previous target; the plan is timed
+  /// from the state it was made from, offset by the filtered solve time (LLMC3Controller).
+  C3Result SolveWithLatency(const LcsResult& lr, const Eigen::VectorXd& target, const SamplingC3Options& options,
+                            SolveSettings settings, const std::vector<LinearConstraint>& extra, json* out) {
+    settings.assumed_solve_time = latency_mode_ == "off" ? 0 : prediction_.filtered_solve_time;
+    const auto start = std::chrono::steady_clock::now();
+    auto res = SolveC3(&lcs_, lr, target, options, qp_options_, settings, extra,
+                       last_inputs_.empty() ? nullptr : &last_inputs_, lr.t0);
+    const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    double latency = 0;
+    if (latency_mode_ != "off") {
+      latency = latency_mode_ == "fixed" ? latency_fixed_ : lr.make_s + wall + ControlLoopDelay();
+      if (lcs_.actor.joint_space) UpdateSolveTime(lcs_, options, latency, &prediction_);
+      RecordPlan(lcs_, res, lr.t0, &prediction_);
+      if (!lcs_.actor.joint_space) UpdateSolveTime(lcs_, options, latency, &prediction_);
+      const double ready = lr.t0 + latency;
+      if (ready > sim_->time() + 1e-9) Simulate(ready - sim_->time());
+    }
+    if (res.finite) last_inputs_ = res.u_sol;
+    (*out)["latency_s"] = latency;
+    (*out)["filtered_solve_time_s"] = prediction_.filtered_solve_time;
+    (*out)["t"] = sim_->time();
+    return res;
+  }
+
   void ClearEpisode() {
+    prediction_.Clear();
     tape_.Clear();
     plans_.clear();
     lcss_.clear();
@@ -179,8 +322,8 @@ class TaskBase : public Task {
                 {"n_lambda", result.n_lambda},
                 {"state_names", lcs_.state_names},
                 {"input_names", lcs_.input_names},
-                {"x0", ToJson(result.x0)},
-                {"contacts", result.contacts}};
+                {"x0", ToJson(result.x0)}};
+    // The resolved contact pairs exist only to build the LCS; the policy never sees them.
     lcss_[id] = std::move(result);
     Trim(&lcss_, 16);
     return out;
@@ -230,7 +373,9 @@ class TaskBase : public Task {
     const int n_ee = lcs_.actor.n_ee;
     json actor_plan = json::array();
     for (int i = 0; i < N; ++i) actor_plan.push_back(ToJson(Eigen::VectorXd(res.x_sol[i].head(n_ee))));
-    json forces = json::array();
+    // Per contact group, the largest planned force on any of its contacts (not which pairs).
+    json forces = json::object();
+    for (const auto& g : lcs_.group_names) forces[g] = 0.0;
     const auto dirs = lr.factory_options.ResolveNumFrictionDirections();
     int offset = 0;
     for (size_t c = 0; c < lr.pairs.size(); ++c) {
@@ -239,10 +384,8 @@ class TaskBase : public Task {
       for (int i = 0; i < N && offset + rays <= res.lambda_sol[i].size(); ++i) {
         peak = std::max(peak, res.lambda_sol[i].segment(offset, rays).sum());
       }
-      forces.push_back({{"pair", c}, {"group", lr.contacts[c]["group"]},
-                        {"geometry_a", lr.contacts[c]["geometry_a"]},
-                        {"geometry_b", lr.contacts[c]["geometry_b"]},
-                        {"peak_planned_force_sum", peak}});
+      const std::string group = lcs_.group_names.at(lr.pair_groups.at(c));
+      forces[group] = std::max(forces.value(group, 0.0), peak);
       offset += rays;
     }
     json objects = json::object();
@@ -293,6 +436,7 @@ class TaskBase : public Task {
   int lcs_counter_ = 0, plan_counter_ = 0;
   bool recording_ = false;
   bool camera_set_ = false;
+  PlanPrediction prediction_;
 };
 
 }  // namespace asl

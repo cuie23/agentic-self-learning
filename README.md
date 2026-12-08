@@ -41,13 +41,16 @@ The run stops after a set number of iterations, after two perfect training
 batches in a row, or at a cost limit. It delivers the iterate with the best
 training score, and scores that iterate on the held-out episodes.
 
-A run that stops early resumes: after Ctrl+C, a crash, or the agent's CLI
-reaching its usage limit, run the same command again and it picks up its
-latest run of that experiment from the last finished iteration, with the
-same agent session (a cut-off iteration is redone). `--fresh` starts a new run
-instead. The same experiment means the same resolved config, less the loop's
-limits and how batches run, so raising `loop.iterations` still resumes. A run
-that is still going is never resumed twice: the command refuses.
+Running the same command again always resumes the latest run under
+`outputs/<name>/`, whatever stopped it (Ctrl+C, a crash, an agent error, the
+agent's CLI reaching its usage limit, or the loop finishing), from the last
+finished iteration and with the same agent session (a cut-off iteration is
+redone). A finished run goes further only if you raise `loop.iterations`.
+`--fresh` starts a new run instead, and `--run-dir DIR` resumes a specific one.
+If the config now differs from the one the run started with (other than the
+loop's limits and how batches run), the command lists the settings that
+changed and goes on with the current config. A run that is still going is
+never resumed twice: the command refuses.
 
 ## Quick start
 
@@ -169,7 +172,9 @@ contact-implicit controllers (LCSFactory, C3 and each robot's OSC) as GaP
 tools whose code the agent can read but not change; it tunes them only
 through parameter files. The controllers come from the head of dairlib's
 [`eric/LLM_C3`](https://github.com/DAIRLab/dairlib/tree/eric/LLM_C3) branch;
-each run rebuilds them first when the branch has moved.
+each run rebuilds them first when the branch has moved. While it writes, the
+agent can run single subgraphs in Drake with `./try.sh` (`agent.trials`),
+for example to tune C3 on one push before a batch.
 
 ```bash
 uv sync --python 3.12                             # no RoboSimStudio needed (no GPU either)

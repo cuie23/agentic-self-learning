@@ -19,6 +19,10 @@ goal pose. The agent never reads this file; it reads the task's brief.
         jitter: {xy_m: 0.02, yaw_deg: 15}
         mass_scale: [0.85, 1.15]       # uniform, times the model's own mass; omit to keep it
         friction_scale: [0.85, 1.15]   # likewise for its friction
+    pose_noise:                  # measurement noise on object poses, one level drawn per episode
+      none: null
+      low: {position_std: 0.002, orientation_std_deg: 2.0}
+      high: {position_std: 0.005, orientation_std_deg: 4.0}
     goal:
       cube:
         position: [x, y, z]      # or "start"
@@ -66,6 +70,15 @@ class ObjectSpec(BaseModel):
     friction_scale: list[float] | None = None
 
 
+class NoiseLevel(BaseModel):
+    """Gaussian measurement noise on object poses (dairlib's ObjectPoseNoise::FromStd)."""
+
+    position_std: float = Field(ge=0)
+    """Metres, on each of x, y and z."""
+    orientation_std_deg: float = Field(ge=0)
+    """Degrees, on each of roll, pitch and yaw (a small rotation composed onto the true orientation)."""
+
+
 class GoalSpec(BaseModel):
     position: list[float] | str = "start"
     orientation: list[float] | str = "start"
@@ -84,6 +97,9 @@ class TaskSpec(BaseModel):
     objects: dict[str, ObjectSpec]
     goal: dict[str, GoalSpec]
     tolerance: Tolerance = Field(default_factory=Tolerance)
+    pose_noise: dict[str, NoiseLevel | None] = Field(default_factory=dict)
+    """Measurement noise levels by name (``null``: none), one drawn uniformly per episode. The noise
+    is on the object poses the policy reads and C3 starts from, never on the simulation or scoring."""
     object_floor_z: float | None = None
     """An object below this height is lost (it fell off): the episode ends there."""
     defaults: str | None = None
@@ -140,8 +156,17 @@ class TaskSpec(BaseModel):
             if g.yaw_deg:
                 q = quat_mul(yaw_quat(math.radians(rng.uniform(*g.yaw_deg))), q)
             goals[name] = [*map(float, q / np.linalg.norm(q)), *map(float, position)]
+        # Drawn last, so adding noise levels leaves every other draw of an episode as it was.
+        noise_level, noise = None, None
+        if self.pose_noise:
+            names = list(self.pose_noise)
+            noise_level = names[int(rng.integers(len(names)))]
+            seed = int(rng.integers(2**31))
+            level = self.pose_noise[noise_level]
+            if level is not None and (level.position_std or level.orientation_std_deg):
+                noise = {**level.model_dump(), "seed": seed}
         return EpisodeDraw(episode_id=int(episode_id), objects=starts, mass_scale=mass, friction_scale=friction,
-                           goals=goals, robot_q=self.robot_q)
+                           goals=goals, robot_q=self.robot_q, pose_noise_level=noise_level, pose_noise=noise)
 
     def score(self, object_q: dict[str, list[float]], goals: dict[str, list[float]]) -> dict[str, Any]:
         """Per object: position and angle error, and whether both are within tolerance."""
@@ -162,10 +187,16 @@ class EpisodeDraw(BaseModel):
     friction_scale: dict[str, float]
     goals: dict[str, list[float]]
     robot_q: list[float] | None = None
+    pose_noise_level: str | None = None
+    """The drawn level's name (``None`` when the task has no levels)."""
+    pose_noise: dict[str, Any] | None = None
+    """``{position_std, orientation_std_deg, seed}`` for the server, or ``None`` for no noise."""
 
     def reset_args(self) -> dict[str, Any]:
         args: dict[str, Any] = {"objects": self.objects, "mass_scale": self.mass_scale,
                                 "friction_scale": self.friction_scale}
+        if self.pose_noise:
+            args["pose_noise"] = self.pose_noise
         if self.robot_q is not None:
             args["robot_q"] = self.robot_q
         return args

@@ -41,6 +41,9 @@ Every field is defined in [`asl/config.py`](../../asl/config.py).
 | `claude_binary`, `codex_binary` | `claude`, `codex` | The CLIs to run. |
 | `allowed_tools` | `Read,Edit,Write,Grep,Glob,Bash(./validate.sh:*)` | Claude Code only: what the session may use. Claude Code also runs read-only shell commands without asking. |
 | `timeout_s` | `7200` | Wall-clock limit for one call. |
+| `trials` | `0` | Drake backend, Claude Code only: how many `./try.sh` runs each round may make (named subgraphs alone, on trial episodes outside the training and held-out sets). 0 offers no `./try.sh`. See [drake.md](drake.md#trying-subgraphs-while-writing). |
+| `trial_seconds` | `0` | The longest one trial may run, in simulated seconds; 0 means the task's episode length. |
+| `encourage_c3` | `false` | Drake only. Adds a paragraph to every brief asking the agent to plan the contact-rich part of the task with C3 (`lcs.make`, `c3.solve`) instead of the OSC alone ([`asl/prompts/encourage_c3.md`](../../asl/prompts/encourage_c3.md)). Each Drake task has `configs/encourage_c3.yaml`. |
 
 ## `feedback`
 
